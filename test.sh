@@ -1500,4 +1500,64 @@ out=$(PLONK_GROUP_MONITORS=maybe run_plonk 2>&1 >/dev/null || true)
 grep -F "unknown group_monitors mode 'maybe'" <<<"$out" >/dev/null || fail "bad group_monitors value warns, got: $out"
 pass "group_monitors: unknown value warns and stays off"
 
+# Regression 2026-12-06: an empty workspace present in `workspaces` but absent
+# from `monitors` (e.g. closed between the two hyprctl calls) stayed in `taken`
+# without being in `blocked` or `plan_src`. apply_plan() then hopped the first
+# workspace to 101 and ping-ponged 101 <-> 102 forever.
+write_stub '{"id":2}' \
+  '[{"name":"DP-3","x":0,"y":0,"focused":true,"activeWorkspace":{"id":2}}]' \
+  '[{"id":1,"name":"1","monitor":"DP-3","windows":0,"ispersistent":false},{"id":2,"name":"2","monitor":"DP-3","windows":1},{"id":3,"name":"3","monitor":"DP-3","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":2}},{"address":"0xb","workspace":{"id":3}}]'
+out=$(timeout 5 env PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id HOME="$tmpdir/home" \
+  WORKSPACE_NAMES_FILE="$names" PLONK_STATE_DIR="$tmpdir/state" PATH="$stub:$PATH" "$PLONK" 2>&1) ||
+  fail "group_monitors must not hang on an un-shown empty workspace, out=$out"
+grep -E 'id = 10[0-9]' "$log" >/dev/null && fail "must never hop to 101+ on un-shown empty ws, log=$(cat "$log")"
+[[ ! -s $log ]] || fail "must leave 2,3 intact until empty 1 disappears, log=$(cat "$log")"
+pass "group_monitors: un-shown empty workspace in snapshot does not spin 101<->102"
+
+# Regression 2026-12-06: standing on an empty workspace on a right-hand monitor
+# while a left-hand monitor packs first must block the empty active id BEFORE
+# the pack loop, or order_pack targets it and deadlocks apply_plan().
+write_stub '{"id":1}' \
+  '[{"name":"A","x":0,"y":0,"focused":false,"activeWorkspace":{"id":2}},{"name":"B","x":100,"y":0,"focused":true,"activeWorkspace":{"id":1}}]' \
+  '[{"id":1,"name":"1","monitor":"B","windows":0,"ispersistent":false},{"id":2,"name":"2","monitor":"A","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":2}}]'
+out=$(timeout 5 env PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id HOME="$tmpdir/home" \
+  WORKSPACE_NAMES_FILE="$names" PLONK_STATE_DIR="$tmpdir/state" PATH="$stub:$PATH" "$PLONK" 2>&1) ||
+  fail "group_monitors must not hang when empty active workspace is on right monitor, out=$out"
+grep -E 'id = (1|10[0-9])\b' "$log" >/dev/null && fail "must not land on empty active ws 1 or spin, log=$(cat "$log")"
+pass "group_monitors: empty active workspace on right monitor is blocked before order_pack"
+
+# Regression 2026-12-06: if one side of a real swap fails mid-cycle after the
+# other side hopped to 101, apply_plan() must NOT ping-pong 101 <-> 102; it must
+# restore 101 -> 4, warn, and exit cleanly.
+write_stub '{"id":4}' "$GM_MON" "$GM_WS" "$GM_CL"
+sed -i 's#dispatch) printf#dispatch) case "$*" in *"workspace = \\"3\\""*|*"address:0xc"*) printf "%s\\n" "$*" >>"'"$log"'"; exit 1;; esac; printf#' "$stub/hyprctl"
+err=$(timeout 5 env PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id HOME="$tmpdir/home" \
+  WORKSPACE_NAMES_FILE="$names" PLONK_STATE_DIR="$tmpdir/state" PATH="$stub:$PATH" "$PLONK" 2>&1 >/dev/null) ||
+  fail "mid-cycle failure must not hang, err=$err"
+grep -F 'id = 102' "$log" >/dev/null && fail "must never ping-pong to 102 on stalled cycle, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "101", id = 4 })' "$log" >/dev/null ||
+  fail "must restore hopped workspace 101 back to 4 when cycle stalls, log=$(cat "$log")"
+grep -F 'stalled on a taken workspace id' <<<"$err" >/dev/null ||
+  fail "must report stalled grouped renumber to stderr, err=$err"
+grep -F 'hl.dsp.focus({ workspace = "3" })' "$log" >/dev/null &&
+  fail "must not refocus to aborted target 3, log=$(cat "$log")"
+pass "group_monitors: mid-cycle failure restores spare and exits without spinning"
+
+# Regression 2026-12-06: keep_open=one + group_monitors=on releasing a held
+# workspace that now has a window must update in-memory ispersistent so the
+# just-released workspace does not bounce 4 -> 5.
+held_state="$tmpdir/state-held-gm"
+mkdir -p "$held_state"
+printf '4\n' >"$held_state/held-workspace"
+write_stub '{"id":4}' \
+  '[{"name":"DP-3","x":0,"y":0,"focused":true,"activeWorkspace":{"id":4}}]' \
+  '[{"id":1,"name":"1","monitor":"DP-3","windows":1},{"id":2,"name":"2","monitor":"DP-3","windows":1},{"id":3,"name":"3","monitor":"DP-3","windows":1},{"id":4,"name":"4","monitor":"DP-3","windows":1,"ispersistent":true}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":2}},{"address":"0xc","workspace":{"id":3}},{"address":"0xd","workspace":{"id":4}}]'
+PLONK_KEEP_OPEN=one PLONK_GROUP_MONITORS=on PLONK_STATE_DIR="$held_state" run_plonk >/dev/null
+grep -F 'persistent = false' "$log" >/dev/null || fail "must release held workspace 4, log=$(cat "$log")"
+grep -F 'change_id' "$log" >/dev/null && fail "just-released workspace 4 must not bounce to 5, log=$(cat "$log")"
+pass "group_monitors + keep_open: releasing a used held workspace does not bounce 4 -> 5"
+
 echo "all tests passed"

@@ -402,7 +402,7 @@ compact_unlocked() {
       [[ -n $addr && $addr != null ]] || continue
       OWN_MOVES["${addr#0x},$dst"]=1
       hypr_dispatch "hl.dsp.window.move({ window = \"address:$addr\", workspace = \"$dst\", follow = false })" \
-        movetoworkspacesilent "$dst,address:$addr"
+        movetoworkspacesilent "$dst,address:$addr" || return 1
     done < <(jq -r --argjson w "$src" '.[] | select(.workspace.id == $w) | .address' <<<"$clients")
   }
 
@@ -605,10 +605,10 @@ compact_unlocked() {
     # Nothing to move: the window-move strategy would dispatch a workspace move
     # for a workspace with no windows and create an empty one somewhere else.
     ((wins > 0)) || return 1
-    move_windows "$src" "$dst"
+    move_windows "$src" "$dst" || return 1
     OWN_WSMOVES[$dst]=1
     hypr_dispatch "hl.dsp.workspace.move({ workspace = \"$dst\", monitor = \"$mon\" })" \
-      moveworkspacetomonitor "$dst" "$mon"
+      moveworkspacetomonitor "$dst" "$mon" || return 1
     taken[$dst]=1
     unset "taken[$src]"   # src is empty now; a later pass may change_id onto it
     remap_name "$src" "$dst"
@@ -726,11 +726,13 @@ compact_unlocked() {
     fi
     if ((prev != 0)); then
       ws_persist "$prev" false
+      workspaces=$(jq -c --argjson p "$prev" 'map(if .id == $p then .ispersistent = false else . end)' <<<"$workspaces")
       if ((quiet)); then echo "plonk: released workspace $prev" >&2
       else echo "released workspace $prev"; fi
     fi
     if ((want != 0)); then
       ws_persist "$want" true
+      workspaces=$(jq -c --argjson w "$want" 'map(if .id == $w then .ispersistent = true else . end)' <<<"$workspaces")
       if ((quiet)); then echo "plonk: holding workspace $want open" >&2
       else echo "holding workspace $want open"; fi
     fi
@@ -879,14 +881,18 @@ compact_unlocked() {
   apply_plan() {
     ((plan_n = ${#plan_src[@]})) || true
     ((plan_n > 0)) || return 0
-    local i left=$plan_n progress tmp via
+    local i left=$plan_n progress tmp via hopped cur next_dst steps orig
+    local iter=0 max_iters=$((plan_n * 3 + 4))
+    local -A src_idx=()
     if ((dry)); then
       for i in "${!plan_src[@]}"; do
         echo "would plonk workspace ${plan_src[i]} -> ${plan_dst[i]} (${plan_mon[i]})"
       done
+      moves=$((moves + plan_n))
       return 0
     fi
-    while ((left > 0)); do
+    while ((left > 0 && iter < max_iters)); do
+      iter=$((iter + 1))
       progress=0
       for i in "${!plan_src[@]}"; do
         [[ -n ${plan_src[i]} ]] || continue
@@ -896,25 +902,70 @@ compact_unlocked() {
         fi
         via=
         [[ -n ${plan_via[i]:-} ]] && via=${plan_via[i]}
-        if ((quiet)); then echo "plonk: plonked workspace ${via:-${plan_src[i]}} -> ${plan_dst[i]} (${plan_mon[i]})" >&2
-        else echo "plonked workspace ${via:-${plan_src[i]}} -> ${plan_dst[i]} (${plan_mon[i]})"; fi
+        orig=${via:-${plan_src[i]}}
+        if ((quiet)); then echo "plonk: plonked workspace $orig -> ${plan_dst[i]} (${plan_mon[i]})" >&2
+        else echo "plonked workspace $orig -> ${plan_dst[i]} (${plan_mon[i]})"; fi
+        if [[ $orig == "$active" ]]; then new_active=${plan_dst[i]}; fi
+        moves=$((moves + 1))
         plan_src[i]=; left=$((left - 1)); progress=1
       done
       ((progress)) && continue
-      # Everything left waits on something else: break the cycle through a spare.
+
+      # Everything left waits on a taken id. Only hop an entry that is genuinely
+      # on a cycle among the remaining moves (and has not already hopped). If a
+      # destination is held by something outside the plan (a snapshot race or an
+      # earlier failed move), hopping cannot free it and would ping-pong 101<->102
+      # forever.
+      src_idx=()
       for i in "${!plan_src[@]}"; do
-        [[ -n ${plan_src[i]} ]] || continue
+        [[ -n ${plan_src[i]} ]] && src_idx[${plan_src[i]}]=$i
+      done
+      hopped=0
+      for i in "${!plan_src[@]}"; do
+        [[ -n ${plan_src[i]} && -z ${plan_via[i]:-} ]] || continue
+        cur=$i
+        steps=0
+        while ((steps <= left)); do
+          next_dst=${plan_dst[cur]}
+          if [[ -z ${src_idx[$next_dst]+x} ]]; then
+            cur=-1
+            break
+          fi
+          cur=${src_idx[$next_dst]}
+          ((cur == i)) && break
+          steps=$((steps + 1))
+        done
+        ((cur == i)) || continue
         tmp=101
-        while [[ -n ${taken[$tmp]+x} ]]; do tmp=$((tmp + 1)); done
-        plan_via[i]=${plan_via[i]:-${plan_src[i]}}
+        while [[ -n ${taken[$tmp]+x} || -n ${blocked[$tmp]+x} || -n ${src_idx[$tmp]+x} ]]; do
+          tmp=$((tmp + 1))
+        done
+        plan_via[i]=${plan_src[i]}
         if renumber "${plan_src[i]}" "$tmp" "${plan_mon[i]}" "${plan_wins[i]}"; then
           plan_src[i]=$tmp
         else
           plan_src[i]=; left=$((left - 1))   # cannot hop: give this one up, never spin
         fi
+        hopped=1
         break
       done
+      if ((hopped == 0)); then
+        # No real cycle left: every remaining move is blocked on a taken id that
+        # nothing in this plan will vacate. Put back any workspace still parked on
+        # a spare number if its original slot is free, then stop cleanly.
+        for i in "${!plan_src[@]}"; do
+          [[ -n ${plan_src[i]} && -n ${plan_via[i]:-} ]] || continue
+          if [[ -z ${taken[${plan_via[i]}]+x} ]]; then
+            renumber "${plan_src[i]}" "${plan_via[i]}" "${plan_mon[i]}" "${plan_wins[i]}" || true
+          fi
+        done
+        echo "plonk: grouped renumber stalled on a taken workspace id; stopping ($left remaining)" >&2
+        break
+      fi
     done
+    if ((left > 0 && iter >= max_iters)); then
+      echo "plonk: grouped renumber hit iteration limit ($max_iters); stopping ($left remaining)" >&2
+    fi
   }
 
   target=1
@@ -926,11 +977,26 @@ compact_unlocked() {
   local grouped=0 plan_n=0
   local -a plan_src=() plan_dst=() plan_mon=() plan_wins=() plan_via=()
   [[ $GROUP_MONITORS == on ]] && grouped=1
+  # If you are standing on an empty workspace that exists in the snapshot, block
+  # its slot BEFORE the pack loop so order_pack (which visits monitors left to
+  # right, not by id) can never assign another monitor's workspace onto it.
+  if ((active > 0 && active_windows == 0)) && [[ -n ${taken[$active]+x} ]]; then
+    blocked[$active]=1
+  fi
   if ((grouped)); then
-    # A persistent workspace is outside the pack but still owns its number.
+    # A persistent workspace is outside the pack, and an empty workspace in the
+    # snapshot that no monitor is showing (e.g. a race between `workspaces` and
+    # `monitors` as it closes) is also excluded from the pack while still in
+    # `taken`. Block both so the plan never targets a slot nobody will vacate.
     while IFS= read -r id; do
       [[ $id =~ ^[0-9]+$ ]] && blocked[$id]=1
-    done < <(jq -r '.[] | select(.id > 0 and .ispersistent == true) | .id' <<<"$workspaces")
+    done < <(jq -r --argjson mon "$monitors" '
+      [$mon[]? | .activeWorkspace.id? // empty | select(. > 0)] as $shown
+      | .[] | select(.id > 0)
+      | .id as $id
+      | select(.ispersistent == true
+               or (.windows == 0 and ((.name // "") | test("^[0-9]+$")) and ($shown | index($id)) == null))
+      | $id' <<<"$workspaces" 2>/dev/null)
   fi
   while IFS=$'\t' read -r ws mon wins; do
     [[ $ws =~ ^[0-9]+$ ]] || continue
@@ -959,8 +1025,6 @@ compact_unlocked() {
     done
     if ((grouped && ws != target)); then
       plan_src+=("$ws"); plan_dst+=("$target"); plan_mon+=("$mon"); plan_wins+=("$wins")
-      if ((ws == active)); then new_active=$target; fi
-      moves=$((moves + 1))
     elif ((target > ws && !grouped)); then
       # Never push a workspace UP the number line — that is not compaction.
       # A reserved slot below it can walk the target past where it already is.
