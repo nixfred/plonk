@@ -14,8 +14,19 @@ command -v jq >/dev/null || fail "jq is required to run tests"
 # outside Hyprland so systemd leaves the service inactive without starting it.
 grep -Fxq "ExecCondition=/bin/sh -c '[ \"\$XDG_CURRENT_DESKTOP\" = \"Hyprland\" ]'" "$SERVICE" ||
   fail "service must use ExecCondition for the Hyprland desktop guard"
+grep -Fxq "ExecStart=%h/.local/bin/plonk --watch" "$SERVICE" ||
+  fail "service ExecStart must point at %h/.local/bin/plonk --watch"
 if command -v systemd-analyze >/dev/null; then
-  systemd-analyze verify "$SERVICE" >/dev/null 2>&1 || fail "invalid systemd unit"
+  # systemd-analyze verify requires the ExecStart binary to exist on disk; point
+  # a temp copy at the repo script so tests pass on clean clones and CI too.
+  unit_dir=$(mktemp -d)
+  sed "s|%h/.local/bin/plonk|$PLONK|" "$SERVICE" >"$unit_dir/plonk.service"
+  systemd-analyze --user verify "$unit_dir/plonk.service" >/dev/null 2>&1 ||
+    systemd-analyze verify "$unit_dir/plonk.service" >/dev/null 2>&1 || {
+      rm -rf "$unit_dir"
+      fail "invalid systemd unit"
+    }
+  rm -rf "$unit_dir"
 fi
 pass "service skips startup outside Hyprland"
 
@@ -736,7 +747,7 @@ for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
 # The flood runs ~2.5s; the compact must land well before it ends.
 XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig \
   PATH="$stub:$PATH" timeout 1.5 "$PLONK" --watch >/dev/null 2>&1 || true
-kill "$flood_pid" 2>/dev/null; wait "$flood_pid" 2>/dev/null || true
+kill "$flood_pid" 2>/dev/null || true; wait "$flood_pid" 2>/dev/null || true
 grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "3", id = 2 })' "$log" >/dev/null ||
   fail "watch starved by continuous windowtitle events, log=$(cat "$log")"
 pass "watch compacts while windowtitle events stream continuously"
@@ -804,7 +815,7 @@ if command -v flock >/dev/null; then
   sleep 1.2   # daemon has compacted once by now
   grep -F 'change_id' "$log" >/dev/null || fail "watch daemon did not compact in the lock-release test, log=$(cat "$log")"
   flock -n "$tmpdir/state-sandbox" -c true || fail "watch daemon keeps holding the lock between rounds"
-  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null || true
+  kill "$watcher" 2>/dev/null || true; wait "$watcher" 2>/dev/null || true
   pass "watch daemon releases the lock after each compact"
 else
   pass "flock not present; lock test skipped"
@@ -1559,5 +1570,311 @@ PLONK_KEEP_OPEN=one PLONK_GROUP_MONITORS=on PLONK_STATE_DIR="$held_state" run_pl
 grep -F 'persistent = false' "$log" >/dev/null || fail "must release held workspace 4, log=$(cat "$log")"
 grep -F 'change_id' "$log" >/dev/null && fail "just-released workspace 4 must not bounce to 5, log=$(cat "$log")"
 pass "group_monitors + keep_open: releasing a used held workspace does not bounce 4 -> 5"
+
+# --- Bug-hunt regressions (v1.4.2) ------------------------------------------
+
+# Bug 1: group_monitors=on + renumber=move (default) swap must update in-memory
+# clients so the second leg (101 -> 3) actually moves the windows back off 101
+# instead of leaving them stranded on workspace 101.
+write_stub '{"id":4}' "$GM_MON" "$GM_WS" "$GM_CL"
+gm_names="$tmpdir/gm-move-names.json"
+printf '%s\n' '{"1":"One","2":"Two","3":"Side","4":"Main"}' >"$gm_names"
+out=$(PLONK_GROUP_MONITORS=on PLONK_RENUMBER=move WORKSPACE_NAMES_FILE="$gm_names" run_plonk)
+grep -Fx 'dispatch hl.dsp.window.move({ window = "address:0xd", workspace = "101", follow = false })' "$log" >/dev/null ||
+  fail "move swap must hop 0xd to spare 101, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.window.move({ window = "address:0xc", workspace = "4", follow = false })' "$log" >/dev/null ||
+  fail "move swap must move 0xc to 4, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.window.move({ window = "address:0xd", workspace = "3", follow = false })' "$log" >/dev/null ||
+  fail "move swap must move 0xd off 101 to 3 (not strand it on 101), log=$(cat "$log")"
+[[ $(jq -cS . "$gm_names") == '{"1":"One","2":"Two","3":"Main","4":"Side"}' ]] ||
+  fail "move swap must preserve all titles with no 101 left behind, got: $(cat "$gm_names")"
+pass "group_monitors + renumber=move: swap moves windows off spare 101 and carries titles"
+
+# Bug 2A: group_monitors=on + change_id with an empty workspace shown on another
+# monitor must NOT oscillate 2 -> 3 -> 2 when already packed.
+write_stub '{"id":1}' \
+  '[{"name":"A","x":0,"y":0,"focused":true,"activeWorkspace":{"id":1}},{"name":"B","x":1920,"y":0,"focused":false,"activeWorkspace":{"id":2}}]' \
+  '[{"id":1,"name":"1","monitor":"A","windows":1},{"id":2,"name":"2","monitor":"B","windows":0,"ispersistent":false}]' \
+  '[{"address":"0xa","workspace":{"id":1}}]'
+out=$(PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id run_plonk)
+[[ $out == "plonk: Already Plonked!" && ! -s $log ]] ||
+  fail "grouped layout with empty workspace on right monitor must be a no-op (no 2->3 bounce), out=$out log=$(cat "$log")"
+pass "group_monitors: already-packed empty workspace on second monitor does not oscillate"
+
+# Bug 2B: group_monitors=off + change_id with an empty workspace on another
+# monitor packs BOTH the empty workspace AND higher workspaces without leaving a gap.
+write_stub '{"id":1}' \
+  '[{"name":"A","x":0,"y":0,"focused":true,"activeWorkspace":{"id":1}},{"name":"B","x":1920,"y":0,"focused":false,"activeWorkspace":{"id":3}}]' \
+  '[{"id":1,"name":"1","monitor":"A","windows":1},{"id":3,"name":"3","monitor":"B","windows":0,"ispersistent":false},{"id":4,"name":"4","monitor":"A","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xd","workspace":{"id":4}}]'
+out=$(PLONK_GROUP_MONITORS=off PLONK_RENUMBER=change_id run_plonk)
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "3", id = 2 })' "$log" >/dev/null ||
+  fail "other monitor empty 3 must pack to 2, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "4", id = 3 })' "$log" >/dev/null ||
+  fail "occupied 4 must take the vacated slot 3 (no gap left behind), log=$(cat "$log")"
+pass "change_id: packing another monitor's empty workspace vacates its slot for higher workspaces"
+
+# Bug 3: group_monitors=on + custom-titled live empty workspace on another
+# monitor keeps its reserved slot instead of being pushed off it.
+write_stub '{"id":1}' \
+  '[{"name":"A","x":0,"y":0,"focused":true,"activeWorkspace":{"id":1}},{"name":"B","x":1920,"y":0,"focused":false,"activeWorkspace":{"id":2}}]' \
+  '[{"id":1,"name":"1","monitor":"A","windows":1},{"id":2,"name":"2","monitor":"B","windows":0,"ispersistent":false},{"id":4,"name":"4","monitor":"A","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":4}}]'
+printf '%s\n' '{"2":"Other monitor","4":"Work"}' >"$archive_names"
+PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id WORKSPACE_NAMES_FILE="$archive_names" run_plonk >/dev/null
+grep -F 'workspace = "2"' "$log" >/dev/null &&
+  fail "custom-titled empty workspace 2 must stay on its reserved slot, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "4", id = 3 })' "$log" >/dev/null ||
+  fail "occupied 4 must pack around titled empty 2 to 3, log=$(cat "$log")"
+jq -e '."2" == "Other monitor" and ."3" == "Work"' "$archive_names" >/dev/null ||
+  fail "titles must stay intact around reserved slot 2: $(cat "$archive_names")"
+pass "group_monitors: custom-titled live empty workspace keeps its reserved slot"
+
+# Bug 4: non-grouped renumber failure must not report success, steal focus, or
+# let the next workspace target the un-moved slot and merge windows into it.
+write_stub '{"id":3}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":3}},{"address":"0xc","workspace":{"id":4}}]'
+sed -i 's#dispatch) printf#dispatch) case "$*" in *"workspace = \\"3\\""*|*"address:0xb"*) printf "%s\\n" "$*" >>"'"$log"'"; exit 1;; esac; printf#' "$stub/hyprctl"
+out=$(run_plonk 2>"$tmpdir/fail-nongrouped.err")
+grep -F 'plonked workspace 3' <<<"$out" >/dev/null && fail "failed renumber must not report success, out=$out"
+grep -F 'failed to renumber workspace 3 -> 2' "$tmpdir/fail-nongrouped.err" >/dev/null ||
+  fail "failed renumber must report loudly on stderr, err=$(cat "$tmpdir/fail-nongrouped.err")"
+grep -E '(workspace = "4", id = 3|address:0xc.*workspace = "3")' "$log" >/dev/null &&
+  fail "subsequent workspace 4 must NOT merge into failed workspace 3, log=$(cat "$log")"
+grep -F 'hl.dsp.focus({ workspace = "2" })' "$log" >/dev/null &&
+  fail "must not shift focus to target 2 when active workspace 3 failed to move, log=$(cat "$log")"
+pass "non-grouped renumber failure is reported and never merges subsequent workspaces into it"
+
+# Bug 10E & 10F: persistent workspaces (empty or occupied) are protected in BOTH
+# group_monitors=off and group_monitors=on.
+write_stub '{"id":1}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":1}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":0,"ispersistent":true},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xc","workspace":{"id":3}}]'
+out=$(PLONK_GROUP_MONITORS=off run_plonk)
+[[ $out == "plonk: Already Plonked!" && ! -s $log ]] ||
+  fail "non-grouped mode must never dump windows into a persistent empty workspace, out=$out log=$(cat "$log")"
+write_stub '{"id":1}' '[{"name":"eDP-1","x":0,"y":0,"focused":true,"activeWorkspace":{"id":1}}]' \
+  '[{"id":2,"name":"2","monitor":"eDP-1","windows":1,"ispersistent":true},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xb","workspace":{"id":2}},{"address":"0xc","workspace":{"id":3}}]'
+for gm in off on; do
+  : >"$log"
+  PLONK_GROUP_MONITORS=$gm run_plonk >/dev/null
+  grep -F 'workspace = "2"' "$log" >/dev/null &&
+    fail "occupied persistent workspace 2 must never be renumbered (group_monitors=$gm), log=$(cat "$log")"
+  grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "3", id = 1 })' "$log" >/dev/null ||
+    fail "non-persistent 3 must still close gap at 1 around persistent 2 (group_monitors=$gm), log=$(cat "$log")"
+done
+pass "persistent workspaces (empty or occupied) keep their numbers in both modes"
+
+# Bug 11: manual plonk never steals focus off a named or persistent workspace.
+write_stub '{"id":82345,"name":"mail"}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":82345}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":82345,"name":"mail","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":82345}}]'
+run_plonk >/dev/null
+grep -F 'hl.dsp.focus' "$log" >/dev/null && fail "must not steal focus off a named workspace, log=$(cat "$log")"
+write_stub '{"id":7,"name":"7"}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":7}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":7,"name":"7","monitor":"eDP-1","windows":0,"ispersistent":true}]' \
+  '[{"address":"0xa","workspace":{"id":1}}]'
+run_plonk >/dev/null
+grep -F 'hl.dsp.focus' "$log" >/dev/null && fail "must not steal focus off a persistent workspace, log=$(cat "$log")"
+pass "manual plonk never steals focus off named or persistent workspaces"
+
+# Bug 5: hypr_dispatch and ws_persist require literal "ok" so legacy fallback
+# triggers when Hyprland prints an error with exit 0.
+cat >"$stub/hyprctl" <<STUB
+#!/bin/bash
+case "\$1" in
+  activeworkspace) printf '%s\n' '{"id":3}' ;;
+  monitors) printf '%s\n' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":3}}]' ;;
+  workspaces) printf '%s\n' '[{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' ;;
+  clients) printf '%s\n' '[{"address":"0xa","workspace":{"id":3}}]' ;;
+  dispatch)
+    printf '%s\n' "\$*" >>"$log"
+    case "\$2" in hl.dsp.*) echo "Invalid dispatcher" ;; *) echo ok ;; esac ;;
+  eval) printf '%s\n' "\$*" >>"$log"; echo "Invalid command" ;;
+  keyword) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$stub/hyprctl"
+: >"$log"
+PLONK_RENUMBER=move run_plonk >/dev/null
+grep -Fx 'dispatch movetoworkspacesilent 1,address:0xa' "$log" >/dev/null ||
+  fail "hypr_dispatch must fall back to legacy movetoworkspacesilent on exit-0 Lua error, log=$(cat "$log")"
+grep -Fx 'dispatch moveworkspacetomonitor 1 eDP-1' "$log" >/dev/null ||
+  fail "hypr_dispatch must fall back to legacy moveworkspacetomonitor on exit-0 Lua error, log=$(cat "$log")"
+pass "hypr_dispatch detects exit-0 Lua errors and runs legacy fallback"
+
+# Bug 10A & 10C: turning keep_open=off releases a previously held workspace;
+# keep_open=one re-pins the held workspace if a config reload dropped persistence.
+held_life="$tmpdir/state-held-life"
+mkdir -p "$held_life"
+printf '9\n' >"$held_life/held-workspace"
+write_stub '{"id":1}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":1}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":9,"name":"9","monitor":"eDP-1","windows":0,"ispersistent":true}]' \
+  '[{"address":"0xa","workspace":{"id":1}}]'
+PLONK_KEEP_OPEN=off PLONK_STATE_DIR="$held_life" run_plonk >/dev/null
+grep -F 'workspace = "9", persistent = false' "$log" >/dev/null ||
+  fail "turning keep_open=off must release the previously held workspace, log=$(cat "$log")"
+[[ ! -e $held_life/held-workspace ]] || fail "turning keep_open=off must clear held-workspace"
+
+printf '9\n' >"$held_life/held-workspace"
+write_stub '{"id":9}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":9}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":9,"name":"9","monitor":"eDP-1","windows":0,"ispersistent":false}]' \
+  '[{"address":"0xa","workspace":{"id":1}}]'
+PLONK_KEEP_OPEN=one PLONK_STATE_DIR="$held_life" run_plonk >/dev/null
+grep -F 'workspace = "9", persistent = true' "$log" >/dev/null ||
+  fail "keep_open=one must re-pin held workspace after reload drops persistence, log=$(cat "$log")"
+pass "keep_open releases on disable and re-pins after config reload"
+
+# Bug 8/9: empty_active=fill stands down when the empty active workspace is persistent.
+write_stub '{"id":2}' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":2}}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":0,"ispersistent":true},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xc","workspace":{"id":3}}]'
+start_event_socket "$SOCK" ''
+PLONK_EMPTY_ACTIVE=fill PLONK_FILL_DELAY_MS=0 run_watch_once >/dev/null
+grep -F 'hl.dsp.focus' "$log" >/dev/null && fail "fill must not jump off a persistent workspace, log=$(cat "$log")"
+pass "empty_active=fill stands down on persistent workspaces"
+
+# Bug 12, 13, 14: title safety — never carry onto named workspaces, blank source
+# never displaces destination, typed beats auto when both carry to same target,
+# and swap spare skips pre-titled 101.
+track="$tmpdir/state-sandbox/window-owners.json"
+mkdir -p "$tmpdir/state-sandbox"
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":82345,"name":"mail","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xb","workspace":{"id":1}},{"address":"0xa","workspace":{"id":82345}}]'
+printf '%s\n' '{"0xa":3,"0xb":1}' >"$track"
+printf '%s\n' '{"1":"Home","3":"Brave"}' >"$names"
+WORKSPACE_NAMES_FILE="$names" run_plonk >/dev/null
+[[ $(jq -r 'has("82345")' "$names") == false ]] ||
+  fail "must never carry a title onto a named workspace's id, got: $(cat "$names")"
+
+write_stub '{"id":3}' '[{"name":"eDP-1"}]' \
+  '[{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":3}}]'
+printf '%s\n' '{}' >"$track"
+printf '%s\n' '{"1":"Keep","3":"   "}' >"$names"
+WORKSPACE_NAMES_FILE="$names" run_plonk >/dev/null
+[[ $(jq -r '."1"' "$names") == Keep ]] ||
+  fail "a blank source title must not displace a real destination title, got: $(cat "$names")"
+
+write_stub '{"id":5}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":5,"name":"5","monitor":"eDP-1","windows":2}]' \
+  '[{"address":"0xb","workspace":{"id":1}},{"address":"0xa","workspace":{"id":5}},{"address":"0xc","workspace":{"id":5}}]'
+printf '%s\n' '{"0xa":2,"0xc":4,"0xb":1}' >"$track"
+printf '%s\n' '{"1":"Home","2":"AutoLow","4":"TypedHigh","_auto":["2"]}' >"$names"
+out=$(WORKSPACE_NAMES_FILE="$names" run_plonk)
+[[ $(jq -cS . "$names") == '{"1":"Home","2":"TypedHigh"}' ]] ||
+  fail "typed title must claim empty destination ahead of lower-numbered auto title, got: $(cat "$names")"
+grep -F 'carried title "AutoLow"' <<<"$out" >/dev/null &&
+  fail "auto title must be dropped directly when typed title claims same destination, got: $out"
+
+write_stub '{"id":4}' "$GM_MON" "$GM_WS" "$GM_CL"
+printf '%s\n' '{"3":"Side","4":"Main","101":"PreLabeled"}' >"$gm_names"
+PLONK_GROUP_MONITORS=on WORKSPACE_NAMES_FILE="$gm_names" run_plonk >/dev/null
+grep -F 'id = 102' "$log" >/dev/null || fail "swap spare must skip pre-titled slot 101, log=$(cat "$log")"
+[[ $(jq -r '."101"' "$gm_names") == PreLabeled ]] ||
+  fail "pre-labeled slot 101 must remain untouched after swap, got: $(cat "$gm_names")"
+pass "title safety: named destinations, blank titles, typed-first carries, and pre-titled spares"
+
+# Bug 19: rescue_stranded ignores 0x0 floating windows and named-workspace windows.
+zero_win=$(mkwin 0xe1 popup 2 true 100 100 0 0)
+named_off=$(mkwin 0xe2 mailapp 82345 true -9000 -9000 500 400)
+write_stub '{"id":1}' "$DP3" \
+  '[{"id":1,"name":"1","monitor":"DP-3","windows":1},{"id":2,"name":"2","monitor":"DP-3","windows":1},{"id":82345,"name":"mail","monitor":"DP-3","windows":1}]' \
+  "[$tiled,$zero_win,$named_off]"
+: >"$log"
+PLONK_RESCUE_STRANDED=on run_plonk >/dev/null
+grep -E 'window\.(resize|move)' "$log" >/dev/null &&
+  fail "0x0 and named-workspace floating windows must not be rescued, log=$(cat "$log")"
+pass "rescue_stranded ignores 0x0 and named-workspace floating windows"
+
+# Bug 6 & 7: watch mode survives empty/malformed socket2 payloads without
+# crashing, and ignores createworkspace/createworkspacev2 emitted by its own move.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+start_event_socket "$SOCK" $'destroyworkspace>>\nmovewindow>>\nmovewindowv2>>,\ncreateworkspace>>\nmoveworkspacev2>>,\ndestroyworkspace>>2\n'
+err=$(XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig \
+  PATH="$stub:$PATH" timeout 3 "$PLONK" --watch 2>&1 >/dev/null || true)
+grep -F 'bad array subscript' <<<"$err" >/dev/null &&
+  fail "malformed socket2 payload crashed watcher: $err"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "3", id = 2 })' "$log" >/dev/null ||
+  fail "watcher must still compact after malformed payloads, log=$(cat "$log")"
+
+printf '%s\n' '{"id":1}' >"$active_file"
+printf '0\n' >"$active_calls"
+printf '%s\n' "$COMPACT_WS" >"$tmpdir/ws.json"
+printf '%s\n' '[{"id":1,"name":"1","monitor":"eDP-1","windows":0},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' >"$tmpdir/ws-fallback.json"
+cat >"$stub/hyprctl" <<STUB
+#!/bin/bash
+case "\$1" in
+  activeworkspace) n=\$(cat "$active_calls"); printf '%s\n' "\$((n + 1))" >"$active_calls"; cat "$active_file" ;;
+  monitors) printf '%s\n' '[{"name":"eDP-1"}]' ;;
+  workspaces) cat "$tmpdir/ws.json" ;;
+  clients) printf '%s\n' '[{"address":"0xa","workspace":{"id":3}}]' ;;
+  layers) printf '%s\n' '{}' ;;
+  dispatch) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  eval) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  *) echo "unexpected hyprctl \$1" >&2; exit 1 ;;
+esac
+STUB
+chmod +x "$stub/hyprctl"
+: >"$log"
+cat >"$tmpdir/self-creates.sh" <<GEN
+exec 2>/dev/null
+sleep 0.3
+printf '%s\n' '{"id":3}' >'$active_file'
+cp '$tmpdir/ws-fallback.json' '$tmpdir/ws.json'
+echo 'destroyworkspace>>2'
+sleep 0.06
+echo 'createworkspace>>1'
+echo 'createworkspacev2>>1,1'
+echo 'movewindow>>A,1'
+echo 'movewindowv2>>A,1,1'
+echo 'moveworkspacev2>>1,1,eDP-1'
+echo 'destroyworkspace>>3'
+echo 'destroyworkspacev2>>3,3'
+sleep 0.5
+GEN
+rm -f "$SOCK"
+socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sh '$tmpdir/self-creates.sh'" &
+for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_SETTLE_US=100000 \
+  PATH="$stub:$PATH" timeout 1.1 "$PLONK" --watch >/dev/null 2>&1 || true
+[[ $(cat "$active_calls") == 5 ]] ||
+  fail "own createworkspace/uppercase-addr events caused an extra round, active calls=$(cat "$active_calls"), log=$(cat "$log")"
+pass "watch survives malformed payloads and swallows own createworkspace events"
+
+# Bug 22: config reports every distinct invalid option and lets later lines override earlier ones.
+write_stub '{"id":3}' '[{"name":"eDP-1"}]' \
+  '[{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":3}}]'
+mkdir -p "$XDG_CONFIG_HOME/plonk"
+printf 'renumber=move\nrenumber=change_id\nfirst_bad=1\nsecond_bad=2\n' >"$XDG_CONFIG_HOME/plonk/config"
+err=$(env -u PLONK_RENUMBER PATH="$stub:$PATH" "$PLONK" 2>&1 >/dev/null)
+grep -F "unknown option 'first_bad'" <<<"$err" >/dev/null || fail "must warn on first_bad, got: $err"
+grep -F "unknown option 'second_bad'" <<<"$err" >/dev/null || fail "must warn on second_bad too, got: $err"
+grep -F 'change_id({ workspace = "3", id = 1 })' "$log" >/dev/null ||
+  fail "later duplicate key in config must override earlier line, log=$(cat "$log")"
+rm -f "$XDG_CONFIG_HOME/plonk/config"
+pass "config warns on each distinct invalid option and honors later overrides"
+
+# Bug 4/28: invalid clients/workspaces JSON from hyprctl fails loudly.
+cat >"$stub/hyprctl" <<'STUB'
+#!/bin/bash
+case "$1" in
+  activeworkspace) printf '%s\n' '{"id":1}' ;;
+  clients) echo "Couldn't connect" ;;
+  *) printf '[]\n' ;;
+esac
+STUB
+chmod +x "$stub/hyprctl"
+if err=$(run_plonk 2>&1); then
+  fail "invalid clients output must fail loudly, got: $err"
+fi
+grep -F 'could not read clients' <<<"$err" >/dev/null ||
+  fail "expected could not read clients error, got: $err"
+pass "invalid compositor snapshot fails loudly"
 
 echo "all tests passed"

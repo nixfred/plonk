@@ -15,17 +15,20 @@ Item {
     ? manifest.__sourceDir + "/plonk"
     : ownPlonkPath
   property int lastExitCode: -1
+  property bool destroying: false
 
   function startWatcher() {
-    if (root.plonkPath !== "" && !watcher.running)
+    if (!root.destroying && root.plonkPath !== "" && !watcher.running)
       watcher.running = true
   }
 
   onPlonkPathChanged: startWatcher()
   Component.onCompleted: startWatcher()
   Component.onDestruction: {
+    root.destroying = true
     restartTimer.stop()
     watcher.running = false
+    compactProcess.running = false
   }
 
   Process {
@@ -33,9 +36,15 @@ Item {
     command: root.plonkPath === ""
       ? []
       : ["setpriv", "--pdeathsig", "TERM", root.plonkPath, "--watch"]
+    stderr: SplitParser {
+      onRead: function(line) {
+        if (line !== "")
+          console.warn(line)
+      }
+    }
     onExited: function(exitCode) {
       root.lastExitCode = exitCode
-      if (root.plonkPath !== "")
+      if (!root.destroying && root.plonkPath !== "")
         restartTimer.restart()
     }
   }
