@@ -142,6 +142,8 @@ Preview the plan, then compact:
 ```bash
 plonk --dry-run
 plonk
+plonk --status          # or: plonk --status --json
+plonk --version
 ```
 
 ## Bind it to a key
@@ -198,11 +200,16 @@ Optional. Environment variables win, then `~/.config/plonk/config` (`key=value` 
 ```ini
 # ~/.config/plonk/config
 renumber=move       # or change_id — see "How it works"   (env PLONK_RENUMBER)
-empty_active=keep   # or fill — see "Auto-plonk"          (env PLONK_EMPTY_ACTIVE)
+empty_active=keep   # or fill — jumps to next occupied workspace above, or nearest below (env PLONK_EMPTY_ACTIVE)
 empty_names=keep    # or archive — preserve old names without reserving vanished slots (env PLONK_EMPTY_NAMES)
 keep_open=off       # or one — hold ONE empty workspace open            (env PLONK_KEEP_OPEN)
 group_monitors=off  # or on — number each monitor's workspaces as a block, left to right (env PLONK_GROUP_MONITORS)
 rescue_stranded=off # or on — bring back a floating window stranded off-screen (env PLONK_RESCUE_STRANDED)
+skip=               # comma-separated workspace IDs to reserve, e.g. skip=9,10 (env PLONK_SKIP)
+settle_us=250000    # watch post-compact settle window in microseconds (env PLONK_SETTLE_US)
+fill_delay_ms=300   # grace in ms before empty_active=fill jumps, capped at 5000 (env PLONK_FILL_DELAY_MS)
+lock_wait=3         # seconds to wait on the compact lock before skipping (env PLONK_LOCK_WAIT)
+reconnect_delay=    # fixed reconnect delay in seconds; blank = exponential backoff 1..30s (env PLONK_RECONNECT_DELAY)
 ```
 
-`PLONK_FILL_DELAY_MS` (default 300) is the grace before `fill` jumps, so a window you open right after closing the last one still lands on the workspace you were on. The older one-line `~/.config/plonk/renumber` file is still honored. Unknown keys are reported once and ignored.
+`fill_delay_ms` / `PLONK_FILL_DELAY_MS` (default 300, max 5000) is the grace before `fill` jumps, so a window you open right after closing the last one still lands on the workspace you were on. `--watch` takes a singleton directory lock (`~/.local/state/plonk/watch.lock`) so running both the plugin and the systemd unit never spawns duplicate daemons. The older one-line `~/.config/plonk/renumber` file is still honored. Unknown keys are reported once and ignored.

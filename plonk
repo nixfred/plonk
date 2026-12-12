@@ -40,9 +40,10 @@
 # empty_active=fill, see below), pauses while the hyprshell/Swish overlay
 # is open. Needs socat.
 #
-# Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify]
+# Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
+VERSION=1.5.0
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -112,6 +113,11 @@ EMPTY_NAMES=keep
 KEEP_OPEN=off
 RESCUE_STRANDED=off
 GROUP_MONITORS=off
+SETTLE_US=250000
+FILL_DELAY_MS=300
+LOCK_WAIT=3
+RECONNECT_DELAY=''
+declare -A SKIP_IDS=()
 declare -A CONFIG_WARNED_SET=()
 config_warn() { # once per distinct message per process: a daemon must not repeat this every round
   local msg=$1
@@ -128,7 +134,9 @@ config_file_usable() {
 }
 read_config() {
   local f_renumber='' f_empty='' f_names='' f_keep='' f_rescue='' f_group=''
-  local renumber empty names keep rescue group line key val n=0
+  local f_skip='' f_settle='' f_fill='' f_lock='' f_reconnect=''
+  local renumber empty names keep rescue group skip settle fill lock_w reconn
+  local line key val tok n=0
   if [[ -n $CONFIG_DIR ]] && config_file_usable "$CONFIG_DIR/config"; then
     while IFS= read -r line || [[ -n $line ]]; do
       line=${line%%#*}
@@ -144,6 +152,11 @@ read_config() {
         keep_open)       f_keep=$val ;;
         rescue_stranded) f_rescue=$val ;;
         group_monitors)  f_group=$val ;;
+        skip)            f_skip=$val ;;
+        settle_us)       f_settle=$val ;;
+        fill_delay_ms)   f_fill=$val ;;
+        lock_wait)       f_lock=$val ;;
+        reconnect_delay) f_reconnect=$val ;;
         *) config_warn "unknown option '$key' in $CONFIG_DIR/config (ignored)" ;;
       esac
     done <"$CONFIG_DIR/config"
@@ -154,6 +167,15 @@ read_config() {
   keep=${PLONK_KEEP_OPEN:-$f_keep}
   rescue=${PLONK_RESCUE_STRANDED:-$f_rescue}
   group=${PLONK_GROUP_MONITORS:-$f_group}
+  skip=${PLONK_SKIP:-$f_skip}
+  settle=${PLONK_SETTLE_US:-$f_settle}
+  fill=${PLONK_FILL_DELAY_MS:-$f_fill}
+  lock_w=${PLONK_LOCK_WAIT:-$f_lock}
+  if [[ -n ${PLONK_RECONNECT_DELAY+x} ]]; then
+    reconn=$PLONK_RECONNECT_DELAY
+  else
+    reconn=$f_reconnect
+  fi
   if [[ -z $renumber && -n $CONFIG_DIR ]] && config_file_usable "$CONFIG_DIR/renumber"; then
     IFS= read -r -n 32 renumber <"$CONFIG_DIR/renumber" || true
     renumber=${renumber//[[:space:]]/}
@@ -182,9 +204,56 @@ read_config() {
     off|on) GROUP_MONITORS=${group:-off} ;;
     *) config_warn "unknown group_monitors mode '$group' (want off or on); off"; GROUP_MONITORS=off ;;
   esac
+  SKIP_IDS=()
+  if [[ -n $skip ]]; then
+    local IFS=,
+    local -a raw_skips=()
+    read -ra raw_skips <<<"$skip"
+    for tok in "${raw_skips[@]}"; do
+      [[ -n $tok ]] || continue
+      if [[ $tok =~ ^[1-9][0-9]*$ ]]; then
+        SKIP_IDS[$tok]=1
+      else
+        config_warn "invalid skip workspace '$tok' (want positive integer); ignored"
+      fi
+    done
+  fi
+  if [[ -z $settle ]]; then
+    SETTLE_US=250000
+  elif [[ $settle =~ ^[0-9]+$ ]]; then
+    SETTLE_US=$settle
+  else
+    config_warn "invalid settle_us '$settle' (want non-negative integer); using 250000"
+    SETTLE_US=250000
+  fi
+  if [[ -z $fill ]]; then
+    FILL_DELAY_MS=300
+  elif [[ $fill =~ ^[0-9]+$ ]]; then
+    FILL_DELAY_MS=$fill
+    ((FILL_DELAY_MS > 5000)) && FILL_DELAY_MS=5000
+  else
+    config_warn "invalid fill_delay_ms '$fill' (want non-negative integer); using 300"
+    FILL_DELAY_MS=300
+  fi
+  if [[ -z $lock_w ]]; then
+    LOCK_WAIT=3
+  elif [[ $lock_w =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    LOCK_WAIT=$lock_w
+  else
+    config_warn "invalid lock_wait '$lock_w' (want number); using 3"
+    LOCK_WAIT=3
+  fi
+  if [[ -z $reconn ]]; then
+    RECONNECT_DELAY=''
+  elif [[ $reconn =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    RECONNECT_DELAY=$reconn
+  else
+    config_warn "invalid reconnect_delay '$reconn' (want number); using backoff"
+    RECONNECT_DELAY=''
+  fi
 }
 
-usage() { echo "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify]" >&2; }
+usage() { echo "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version" >&2; }
 
 # --watch runs for days. bash parses a script as it goes and keeps what it has
 # already read in memory, so a daemon whose script is REPLACED underneath it
@@ -207,13 +276,21 @@ watch=0
 quiet=0
 keep_empty_active=0
 notify_en=0
+status_mode=0
+json_out=0
 for arg in "$@"; do
   case "$arg" in
     -n|--dry-run) dry=1 ;;
     -w|--watch) watch=1 quiet=1 keep_empty_active=1 ;;
     --notify) notify_en=1 ;;
+    --status) status_mode=1 ;;
+    --json) json_out=1 ;;
+    -V|--version)
+      echo "plonk $VERSION"
+      exit 0
+      ;;
     -h|--help)
-      echo "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify]"
+      echo "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version"
       exit 0
       ;;
     *)
@@ -223,6 +300,8 @@ for arg in "$@"; do
   esac
 done
 if ((dry && watch)); then usage; exit 2; fi
+if ((status_mode && (dry || watch || notify_en))); then usage; exit 2; fi
+if ((json_out && !status_mode)); then usage; exit 2; fi
 if (($# > 2)); then usage; exit 2; fi
 
 for c in hyprctl jq; do command -v "$c" >/dev/null || { echo "plonk: $c not found" >&2; exit 1; }; done
@@ -286,8 +365,9 @@ state_dir_ok() {
 # review #2941). The lock lives exactly as long as one compact: fd 9 is
 # closed on the way out (a long-lived daemon must not keep holding it).
 compact() {
-  local rc=0 lock_wait=${PLONK_LOCK_WAIT:-3}
-  [[ $lock_wait =~ ^[0-9]+(\.[0-9]+)?$ ]] || lock_wait=3
+  local rc=0 lock_wait
+  read_config
+  lock_wait=$LOCK_WAIT
   COMPACT_LOCK_SKIPPED=0
   if state_dir_ok && command -v flock >/dev/null; then
     if { exec 9<"$STATE_DIR"; } 2>/dev/null; then
@@ -379,7 +459,7 @@ compact_unlocked() {
         .[]
         | select(.floating == true and .mapped == true and (.hidden != true)
                  and ((.workspace.id // 0) > 0)
-                 and (.fullscreen == 0 or .fullscreen == false or .fullscreen == null)
+                 and (.fullscreen == 0 or .fullscreen == 1 or .fullscreen == false or .fullscreen == null)
                  and ((.address // "") | test("^0x[0-9a-fA-F]+$"))
                  and ((.at | type) == "array" and (.at | length) >= 2
                       and (.at[0] | type) == "number" and (.at[1] | type) == "number")
@@ -467,18 +547,32 @@ compact_unlocked() {
   done < <(jq -r '.[] | select(.id > 0 and ((.name // "") | test("^[0-9]+$") | not)) | .id' <<<"$workspaces")
 
   move_windows() { # src dst
-    local src=$1 dst=$2 moved=0 bare
-    OWN_DESTROYS[$src]=1
-    OWN_CREATES[$dst]=1
+    local src=$1 dst=$2 bare addr moved_addr
+    local -a addrs=() moved_addrs=()
     while IFS= read -r addr; do
       [[ $addr =~ ^0x[0-9a-fA-F]+$ ]] || continue
+      addrs+=("$addr")
+    done < <(jq -r --argjson w "$src" '.[] | select(.workspace.id == $w and .pinned != true) | .address' <<<"$clients")
+    ((${#addrs[@]} > 0)) || return 1
+    OWN_DESTROYS[$src]=1
+    OWN_CREATES[$dst]=1
+    for addr in "${addrs[@]}"; do
       bare=${addr#0x}
       OWN_MOVES["${bare,,},$dst"]=1
-      hypr_dispatch "hl.dsp.window.move({ window = \"address:$addr\", workspace = \"$dst\", follow = false })" \
-        movetoworkspacesilent "$dst,address:$addr" || return 1
-      moved=$((moved + 1))
-    done < <(jq -r --argjson w "$src" '.[] | select(.workspace.id == $w) | .address' <<<"$clients")
-    ((moved > 0))
+      if ! hypr_dispatch "hl.dsp.window.move({ window = \"address:$addr\", workspace = \"$dst\", follow = false })" \
+          movetoworkspacesilent "$dst,address:$addr"; then
+        # Roll back any windows already moved so the workspace is never split.
+        for moved_addr in "${moved_addrs[@]}"; do
+          bare=${moved_addr#0x}
+          OWN_MOVES["${bare,,},$src"]=1
+          hypr_dispatch "hl.dsp.window.move({ window = \"address:$moved_addr\", workspace = \"$src\", follow = false })" \
+            movetoworkspacesilent "$src,address:$moved_addr" || true
+        done
+        return 1
+      fi
+      moved_addrs+=("$addr")
+    done
+    ((${#moved_addrs[@]} > 0))
   }
 
   # Snapshot the names file before plonk rewrites it (keeps the last 20 in
@@ -744,19 +838,22 @@ compact_unlocked() {
     [[ $is_pers != true ]] || return 1
     mon=$(jq -r --argjson a "$a" '[.[] | select(.id == $a) | .monitor] | first // empty' <<<"$workspaces")
     [[ -n $mon ]] || return 1
-    next=$(jq -r --argjson a "$a" --arg m "$mon" \
-      '[.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min // empty' <<<"$workspaces")
+    next=$(jq -r --argjson a "$a" --arg m "$mon" '
+      ([.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min)
+      // ([.[] | select(.id > 0 and .id < $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | max)
+      // empty' <<<"$workspaces")
     [[ -n $next ]] || return 1
-    delay_ms=${PLONK_FILL_DELAY_MS:-300}
-    [[ $delay_ms =~ ^[0-9]+$ ]] || delay_ms=300
+    delay_ms=$FILL_DELAY_MS
     if ((delay_ms > 0)); then sleep "$((delay_ms / 1000)).$(printf '%03d' $((delay_ms % 1000)))"; fi
     now_active=$(hyprctl activeworkspace -j 2>/dev/null 9>&- | jq -r '.id' 2>/dev/null || true)
     [[ $now_active == "$a" ]] || return 1
     now_ws=$(hyprctl workspaces -j 2>/dev/null 9>&-) && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$now_ws" || return 1
     now_windows=$(jq -r --argjson a "$a" '[.[] | select(.id == $a) | .windows] | first // 0' <<<"$now_ws")
     [[ $now_windows == 0 ]] || return 1
-    next=$(jq -r --argjson a "$a" --arg m "$mon" \
-      '[.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min // empty' <<<"$now_ws")
+    next=$(jq -r --argjson a "$a" --arg m "$mon" '
+      ([.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min)
+      // ([.[] | select(.id > 0 and .id < $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | max)
+      // empty' <<<"$now_ws")
     [[ -n $next ]] || return 1
     hypr_dispatch "hl.dsp.focus({ workspace = \"$next\" })" workspace "$next" || return 1
     echo "plonk: workspace $a emptied under you; moved to $next" >&2
@@ -991,7 +1088,7 @@ compact_unlocked() {
     names_doc=$archived_names
   fi
 
-  if [[ -n $names_doc ]] && ((dry == 0)) && [[ $(jq -cS . <<<"$names_doc") != $(jq -cS . <<<"$names_before") ]]; then
+  if [[ -n $names_doc ]] && ((dry == 0)) && [[ "$(jq -cS . <<<"$names_doc")" != "$(jq -cS . <<<"$names_before")" ]]; then
     backup_names
     tmp_names=$(mktemp "${NAMES_FILE}.XXXXXX") || return 1
     if printf '%s\n' "$names_doc" > "$tmp_names" && mv -- "$tmp_names" "$NAMES_FILE"; then
@@ -1057,14 +1154,37 @@ compact_unlocked() {
     ((plan_n > 0)) || return 0
     local i left=$plan_n progress tmp via hopped cur next_dst steps orig
     local iter=0 max_iters=$((plan_n * 3 + 4))
-    local -A src_idx=() dst_used=()
+    local -A src_idx=() dst_used=() titled_slots=()
+    if [[ -n $names_for_slots ]]; then
+      while IFS= read -r id; do
+        [[ $id =~ ^[0-9]+$ ]] && titled_slots[$id]=1
+      done < <(jq -r 'if type == "object" then keys[] | select(test("^[1-9][0-9]*$")) else empty end' <<<"$names_for_slots" 2>/dev/null)
+    fi
+    rescue_from_spare() { # spare_id orig_id mon wins [avoid_dst]
+      local spare=$1 orig_id=$2 mon=$3 wins=$4 avoid=${5:-} fallback
+      if [[ -z ${taken[$orig_id]+x} ]]; then
+        if renumber "$spare" "$orig_id" "$mon" "$wins"; then
+          [[ $orig_id == "$active" ]] && new_active=$orig_id
+          return 0
+        fi
+      fi
+      fallback=1
+      while [[ -n ${taken[$fallback]+x} || -n ${blocked[$fallback]+x} || -n ${titled_slots[$fallback]+x} || ( -n $avoid && $fallback == "$avoid" ) ]] || ((skip_target != 0 && fallback == skip_target)); do
+        fallback=$((fallback + 1))
+      done
+      if renumber "$spare" "$fallback" "$mon" "$wins"; then
+        echo "plonk: restored workspace $orig_id off spare $spare -> $fallback ($mon)" >&2
+        [[ $orig_id == "$active" ]] && new_active=$fallback
+        return 0
+      fi
+      echo "plonk: workspace $orig_id remains on spare $spare; move it manually" >&2
+      return 1
+    }
     restore_spares() {
       local k
       for k in "${!plan_src[@]}"; do
         [[ -n ${plan_src[k]} && -n ${plan_via[k]:-} ]] || continue
-        if [[ -z ${taken[${plan_via[k]}]+x} ]]; then
-          renumber "${plan_src[k]}" "${plan_via[k]}" "${plan_mon[k]}" "${plan_wins[k]}" || true
-        fi
+        rescue_from_spare "${plan_src[k]}" "${plan_via[k]}" "${plan_mon[k]}" "${plan_wins[k]}" || true
       done
     }
     if ((dry)); then
@@ -1084,8 +1204,8 @@ compact_unlocked() {
         orig=${via:-${plan_src[i]}}
         if ! renumber "${plan_src[i]}" "${plan_dst[i]}" "${plan_mon[i]}" "${plan_wins[i]}"; then
           echo "plonk: failed to renumber workspace $orig -> ${plan_dst[i]} (${plan_mon[i]})" >&2
-          if [[ -n $via && -z ${taken[$via]+x} ]]; then
-            renumber "${plan_src[i]}" "$via" "${plan_mon[i]}" "${plan_wins[i]}" || true
+          if [[ -n $via ]]; then
+            rescue_from_spare "${plan_src[i]}" "$via" "${plan_mon[i]}" "${plan_wins[i]}" "${plan_dst[i]}" || true
           fi
           plan_src[i]=; left=$((left - 1)); progress=1; continue
         fi
@@ -1110,12 +1230,6 @@ compact_unlocked() {
           dst_used[${plan_dst[i]}]=1
         fi
       done
-      local -A titled_slots=()
-      if [[ -n $names_for_slots ]]; then
-        while IFS= read -r id; do
-          [[ $id =~ ^[0-9]+$ ]] && titled_slots[$id]=1
-        done < <(jq -r 'if type == "object" then keys[] | select(test("^[1-9][0-9]*$")) else empty end' <<<"$names_for_slots" 2>/dev/null)
-      fi
       hopped=0
       for i in "${!plan_src[@]}"; do
         [[ -n ${plan_src[i]} && -z ${plan_via[i]:-} ]] || continue
@@ -1181,6 +1295,11 @@ compact_unlocked() {
       ((id == active)) && active_is_persistent=1
     fi
   done < <(jq -r '.[] | select(.id > 0 and .ispersistent == true) | .id' <<<"$workspaces" 2>/dev/null)
+  # User-reserved workspace numbers (skip=9,10 / PLONK_SKIP): never packed or overwritten.
+  for id in "${!SKIP_IDS[@]}"; do
+    blocked[$id]=1
+    ((id == active)) && active_seen=1
+  done
   # If you are standing on an empty workspace that exists in the snapshot, block
   # its slot BEFORE the pack loop so order_pack (which visits monitors left to
   # right, not by id) can never assign another monitor's workspace onto it, and
@@ -1380,7 +1499,7 @@ watch_connection() {
 
   is_compact_trigger() {
     case "$1" in
-      openwindow|closewindow|movewindow|movewindowv2|destroyworkspace|destroyworkspacev2|moveworkspace|moveworkspacev2|monitoradded|monitorremoved|configreloaded)
+      openwindow|closewindow|movewindow|movewindowv2|destroyworkspace|destroyworkspacev2|moveworkspace|moveworkspacev2|monitoradded|monitoraddedv2|monitorremoved|monitorremovedv2|configreloaded)
         return 0 ;;
       # Creating a workspace opens no hole, which is why this was only ever
       # listening for destruction. But keep_open=one has to react the moment
@@ -1398,8 +1517,7 @@ watch_connection() {
   # spinners, browsers), so an idle-based read -t never returns and the
   # watcher would sit here forever, never compacting.
   drain() {
-    local budget_us=${PLONK_SETTLE_US:-250000} now left
-    [[ $budget_us =~ ^[0-9]+$ ]] || budget_us=250000
+    local budget_us=$SETTLE_US now left
     local deadline=$(( ${EPOCHREALTIME//[.,]/} + budget_us ))
     while :; do
       now=${EPOCHREALTIME//[.,]/}
@@ -1428,7 +1546,10 @@ watch_connection() {
   }
   # Connect before the initial compact. Events that land during that first
   # snapshot are buffered on this fd and cannot fall through a startup gap.
-  exec {event_fd}< <(socat -u UNIX-CONNECT:"$sock" -)
+  # Close the watch singleton lock fd (8) inside the socat subshell so a
+  # lingering child never keeps the daemon lock alive.
+  WATCH_CONNECTED=1
+  exec {event_fd}< <(exec 8>&-; socat -u UNIX-CONNECT:"$sock" -)
   EVENT_FD=$event_fd
   SOCAT_PID=$!
 
@@ -1535,12 +1656,33 @@ restart_if_updated() {
     EVENT_FD=
   fi
   kill_socat
+  { exec 8>&-; } 2>/dev/null || true
   exec "$SELF_PATH" "${SELF_ARGS[@]}"
 }
 
+WATCH_CONNECTED=0
 watch() {
-  local delay
+  local delay backoff=1 watch_lock_dir
   command -v socat >/dev/null || { echo "plonk: socat not found (needed for --watch)" >&2; return 1; }
+  # Single-instance watch lock on a dedicated directory inode under $STATE_DIR
+  # (separate from $STATE_DIR itself so it never collides with compact()'s fd 9
+  # lock, and opened read-only so no predictable lock file is ever written).
+  if state_dir_ok && command -v flock >/dev/null; then
+    watch_lock_dir="$STATE_DIR/watch.lock"
+    if [[ ! -L $watch_lock_dir ]]; then
+      if [[ ! -d $watch_lock_dir ]]; then
+        mkdir -p "$watch_lock_dir" 2>/dev/null || true
+        chmod 700 "$watch_lock_dir" 2>/dev/null || true
+      fi
+      if [[ -d $watch_lock_dir && ! -L $watch_lock_dir ]] && { exec 8<"$watch_lock_dir"; } 2>/dev/null; then
+        if ! flock -n 8 2>/dev/null; then
+          { exec 8>&-; } 2>/dev/null || true
+          echo "plonk: already watching" >&2
+          return 0
+        fi
+      fi
+    fi
+  fi
   # Clean up, then die of the same signal (not `exit 143`): systemd and
   # Quickshell read "killed by SIGTERM" as a clean stop, but an exit CODE
   # of 143 after `systemctl stop` marks the unit failed.
@@ -1551,15 +1693,109 @@ watch() {
 
   while true; do
     restart_if_updated
+    read_config
+    WATCH_CONNECTED=0
     watch_connection || true
-    echo "plonk: event socket closed; reconnecting" >&2
-    delay=${PLONK_RECONNECT_DELAY:-1}
-    [[ $delay =~ ^[0-9]+(\.[0-9]+)?$ ]] || delay=1
+    if ((WATCH_CONNECTED)); then
+      echo "plonk: event socket closed; reconnecting" >&2
+      backoff=1
+    fi
+    if [[ -n $RECONNECT_DELAY ]]; then
+      delay=$RECONNECT_DELAY
+    else
+      delay=$backoff
+      ((backoff < 30)) && backoff=$((backoff * 2))
+      ((backoff > 30)) && backoff=30
+    fi
     sleep "$delay"
   done
 }
 
-if ((watch)); then
+show_status() {
+  local active workspaces watching=false held='' id max_occ=0 first_gap=''
+  local -a occupied=() skip_list=()
+  local -A occ_set=() skip_or_blocked=()
+  read_config
+  if state_dir_ok && command -v flock >/dev/null && [[ -d "$STATE_DIR/watch.lock" && ! -L "$STATE_DIR/watch.lock" ]]; then
+    if ! (exec 8<"$STATE_DIR/watch.lock" && flock -n 8) 2>/dev/null; then
+      watching=true
+    fi
+  fi
+  if [[ -n $HELD_FILE && -f $HELD_FILE && ! -L $HELD_FILE ]]; then
+    IFS= read -r -n 16 held <"$HELD_FILE" || true
+    [[ $held =~ ^[1-9][0-9]*$ ]] || held=''
+  fi
+  active=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id' 2>/dev/null || true)
+  [[ $active =~ ^-?[0-9]+$ ]] || { echo "plonk: could not read active workspace" >&2; return 1; }
+  if ! workspaces=$(hyprctl workspaces -j 2>/dev/null) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$workspaces"; then
+    echo "plonk: could not read workspaces" >&2
+    return 1
+  fi
+  while IFS= read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] || continue
+    occupied+=("$id")
+    occ_set[$id]=1
+    ((id > max_occ)) && max_occ=$id
+  done < <(jq -r '[.[] | select(.id > 0 and .windows > 0 and ((.name // "") | test("^[0-9]+$"))) | .id] | sort[]' <<<"$workspaces")
+  while IFS= read -r id; do
+    [[ $id =~ ^[0-9]+$ ]] && skip_or_blocked[$id]=1
+  done < <(jq -r '.[] | select(.id > 0 and (.ispersistent == true or ((.name // "") | test("^[0-9]+$") | not))) | .id' <<<"$workspaces")
+  for id in "${!SKIP_IDS[@]}"; do
+    skip_or_blocked[$id]=1
+    skip_list+=("$id")
+  done
+  if ((${#skip_list[@]} > 1)); then
+    mapfile -t skip_list < <(printf '%s\n' "${skip_list[@]}" | sort -n)
+  fi
+  for ((id = 1; id < max_occ; id++)); do
+    if [[ -z ${occ_set[$id]+x} && -z ${skip_or_blocked[$id]+x} ]]; then
+      first_gap=$id
+      break
+    fi
+  done
+  if ((json_out)); then
+    local occ_json skip_json held_json gap_json
+    occ_json=$(printf '%s\n' "${occupied[@]}" | jq -R 'select(length > 0) | tonumber' | jq -s '.')
+    skip_json=$(printf '%s\n' "${skip_list[@]}" | jq -R 'select(length > 0) | tonumber' | jq -s '.')
+    held_json=${held:-null}
+    gap_json=${first_gap:-null}
+    jq -n \
+      --arg version "$VERSION" \
+      --argjson watching "$watching" \
+      --argjson active "$active" \
+      --argjson occupied "$occ_json" \
+      --argjson first_gap "$gap_json" \
+      --argjson held "$held_json" \
+      --arg renumber "$RENUMBER" \
+      --arg empty_active "$EMPTY_ACTIVE" \
+      --arg empty_names "$EMPTY_NAMES" \
+      --arg keep_open "$KEEP_OPEN" \
+      --arg rescue_stranded "$RESCUE_STRANDED" \
+      --arg group_monitors "$GROUP_MONITORS" \
+      --argjson skip "$skip_json" \
+      --argjson settle_us "$SETTLE_US" \
+      --argjson fill_delay_ms "$FILL_DELAY_MS" \
+      --argjson lock_wait "$LOCK_WAIT" \
+      --arg reconnect_delay "$RECONNECT_DELAY" \
+      '{version: $version, watching: $watching, active: $active, occupied: $occupied, first_gap: $first_gap, held: $held,
+        config: {renumber: $renumber, empty_active: $empty_active, empty_names: $empty_names, keep_open: $keep_open,
+                 rescue_stranded: $rescue_stranded, group_monitors: $group_monitors, skip: $skip,
+                 settle_us: $settle_us, fill_delay_ms: $fill_delay_ms, lock_wait: $lock_wait,
+                 reconnect_delay: (if $reconnect_delay == "" then null else ($reconnect_delay | tonumber) end)}}'
+  else
+    echo "plonk $VERSION"
+    echo "watching: $watching"
+    echo "active: $active"
+    echo "occupied: ${occupied[*]:-none}"
+    echo "first gap: ${first_gap:-none}"
+    echo "held: ${held:-none}"
+    echo "config: renumber=$RENUMBER group_monitors=$GROUP_MONITORS empty_active=$EMPTY_ACTIVE empty_names=$EMPTY_NAMES keep_open=$KEEP_OPEN rescue_stranded=$RESCUE_STRANDED skip=${skip_list[*]:-none}"
+  fi
+}
+
+if ((status_mode)); then
+  show_status
+elif ((watch)); then
   watch
 else
   compact

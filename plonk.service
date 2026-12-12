@@ -7,7 +7,7 @@ StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecCondition=/bin/sh -c '[ "$XDG_CURRENT_DESKTOP" = "Hyprland" ]'
+ExecCondition=/bin/sh -c 'case ":${XDG_CURRENT_DESKTOP}:" in *:Hyprland:*) exit 0;; *) exit 1;; esac'
 ExecStart=%h/.local/bin/plonk --watch
 Restart=on-failure
 RestartSec=5

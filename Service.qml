@@ -9,16 +9,25 @@ Item {
   // back to this file's own location: plonk ships next to Service.qml.
   readonly property string ownPlonkPath: {
     var url = Qt.resolvedUrl("plonk").toString()
-    return url.indexOf("file://") === 0 ? decodeURIComponent(url.slice(7)) : ""
+    if (url.indexOf("file://") === 0)
+      return decodeURIComponent(url.slice(7))
+    if (url.charAt(0) === "/")
+      return url
+    console.warn("plonk: cannot resolve binary path from", url)
+    return ""
   }
   readonly property string plonkPath: manifest && manifest.__sourceDir
     ? manifest.__sourceDir + "/plonk"
     : ownPlonkPath
   property int lastExitCode: -1
   property bool destroying: false
+  // Mirror plonk.service StartLimitBurst=3 / StartLimitIntervalSec=120 so a
+  // broken environment cannot spin forever in a 5s restart loop.
+  property var restartTimestamps: []
+  property bool restartHalted: false
 
   function startWatcher() {
-    if (!root.destroying && root.plonkPath !== "" && !watcher.running)
+    if (!root.destroying && !root.restartHalted && root.plonkPath !== "" && !watcher.running)
       watcher.running = true
   }
 
@@ -44,8 +53,23 @@ Item {
     }
     onExited: function(exitCode) {
       root.lastExitCode = exitCode
-      if (!root.destroying && root.plonkPath !== "")
-        restartTimer.restart()
+      if (root.destroying || root.plonkPath === "") return
+      // Exit 0 (e.g. another watcher already holds the lock) stops cleanly.
+      if (exitCode === 0) return
+      var now = Date.now()
+      var recent = []
+      for (var i = 0; i < root.restartTimestamps.length; i++) {
+        if (now - root.restartTimestamps[i] < 120000)
+          recent.push(root.restartTimestamps[i])
+      }
+      recent.push(now)
+      root.restartTimestamps = recent
+      if (recent.length > 3) {
+        root.restartHalted = true
+        console.error("plonk: watcher failed too many times in 120s; stopping restarts (last exit " + exitCode + ")")
+        return
+      }
+      restartTimer.restart()
     }
   }
 

@@ -11,9 +11,10 @@ pass() { echo "PASS: $*"; }
 command -v jq >/dev/null || fail "jq is required to run tests"
 
 # A successful ExecStartPre does not skip ExecStart. ExecCondition must fail
-# outside Hyprland so systemd leaves the service inactive without starting it.
-grep -Fxq "ExecCondition=/bin/sh -c '[ \"\$XDG_CURRENT_DESKTOP\" = \"Hyprland\" ]'" "$SERVICE" ||
-  fail "service must use ExecCondition for the Hyprland desktop guard"
+# outside Hyprland (including multi-value XDG_CURRENT_DESKTOP like Hyprland:uwsm)
+# so systemd leaves the service inactive without starting it.
+grep -Fxq "ExecCondition=/bin/sh -c 'case \":\${XDG_CURRENT_DESKTOP}:\" in *:Hyprland:*) exit 0;; *) exit 1;; esac'" "$SERVICE" ||
+  fail "service must use ExecCondition with XDG colon-list Hyprland guard"
 grep -Fxq "ExecStart=%h/.local/bin/plonk --watch" "$SERVICE" ||
   fail "service ExecStart must point at %h/.local/bin/plonk --watch"
 if command -v systemd-analyze >/dev/null; then
@@ -71,10 +72,10 @@ run_plonk() { PATH="$stub:$PATH" "$PLONK" "$@"; }
 # --- --help / bad args never dispatch --------------------------------------
 write_stub '{"id":1}' '[]' '[]' '[]'
 out=$(run_plonk --help) || fail "--help should exit 0"
-[[ $out == "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify]" ]] || fail "--help prints usage"
+[[ $out == "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version" ]] || fail "--help prints usage"
 [[ ! -s $log ]] || fail "--help does not dispatch"
 out=$(env -u HOME -u XDG_CONFIG_HOME PATH="$stub:$PATH" "$PLONK" --help) || fail "--help should work without HOME"
-[[ $out == "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify]" ]] || fail "--help without HOME prints usage"
+[[ $out == "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version" ]] || fail "--help without HOME prints usage"
 run_plonk --bogus >/dev/null 2>&1 && fail "unknown flag should exit non-zero" || true
 [[ ! -s $log ]] || fail "unknown flag does not dispatch"
 run_plonk -n extra >/dev/null 2>&1 && fail "extra args should exit non-zero" || true
@@ -1876,5 +1877,218 @@ fi
 grep -F 'could not read clients' <<<"$err" >/dev/null ||
   fail "expected could not read clients error, got: $err"
 pass "invalid compositor snapshot fails loudly"
+
+# ===========================================================================
+# Grok Build audit regressions (2026-12-12)
+# ===========================================================================
+
+# BUG-1: grouped swap where 3 -> 4 succeeds, then final hop 101 -> 3 fails.
+# Slot 4 is now taken, so rescue_from_spare must move 101 off the spare onto
+# a free unblocked slot (5) instead of stranding windows on 101.
+write_stub '{"id":4}' "$GM_MON" "$GM_WS" "$GM_CL"
+sed -i 's#dispatch) printf#dispatch) case "$*" in *"workspace = \\"101\\", id = 3"*|*"window = \\"address:0xd\\", workspace = \\"3\\""*|*"3,address:0xd"*) printf "%s\\n" "$*" >>"'"$log"'"; exit 1;; esac; printf#' "$stub/hyprctl"
+err=$(timeout 5 env PLONK_GROUP_MONITORS=on PLONK_RENUMBER=change_id HOME="$tmpdir/home" \
+  WORKSPACE_NAMES_FILE="$names" PLONK_STATE_DIR="$tmpdir/state" PATH="$stub:$PATH" "$PLONK" 2>&1 >/dev/null) ||
+  fail "final-hop swap failure must not hang, err=$err"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "4", id = 101 })' "$log" >/dev/null ||
+  fail "expected 4 -> 101 hop, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "3", id = 4 })' "$log" >/dev/null ||
+  fail "expected 3 -> 4 leg to succeed, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "101", id = 5 })' "$log" >/dev/null ||
+  fail "expected 101 to rescue off spare onto free slot 5, log=$(cat "$log")"
+grep -F 'restored workspace 4 off spare 101 -> 5' <<<"$err" >/dev/null ||
+  fail "expected stderr notice of spare rescue, err=$err"
+pass "group_monitors: failed final swap hop rescues workspace off spare 101"
+
+# BUG-2: move_windows rolls back already-moved windows on mid-move failure,
+# and skips pinned clients cleanly.
+write_stub '{"id":3}' '[{"name":"eDP-1"}]' \
+  '[{"id":3,"name":"3","monitor":"eDP-1","windows":3}]' \
+  '[{"address":"0xaa","workspace":{"id":3},"pinned":false},{"address":"0xbb","workspace":{"id":3},"pinned":false},{"address":"0xcc","workspace":{"id":3},"pinned":true}]'
+sed -i 's#dispatch) printf#dispatch) case "$*" in *"address:0xbb"*) printf "%s\\n" "$*" >>"'"$log"'"; exit 1;; esac; printf#' "$stub/hyprctl"
+err=$(PLONK_RENUMBER=move HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state" PATH="$stub:$PATH" "$PLONK" 2>&1 >/dev/null) || true
+grep -F 'address:0xcc' "$log" >/dev/null &&
+  fail "pinned client 0xcc must not be dispatched by move_windows, log=$(cat "$log")"
+grep -F 'window = "address:0xaa", workspace = "3"' "$log" >/dev/null ||
+  fail "already-moved 0xaa must roll back to 3 after 0xbb fails, log=$(cat "$log")"
+pass "move_windows rolls back on partial failure and skips pinned clients"
+
+# BUG-3: rescue_stranded rescues maximized (fullscreen: 1) floating off-screen
+# windows while still skipping exclusive fullscreen (fullscreen: 2).
+write_stub '{"id":1}' \
+  '[{"name":"DP-3","x":0,"y":0,"width":2560,"height":1440,"scale":1,"transform":0,"focused":true,"disabled":false}]' \
+  '[{"id":1,"name":"1","monitor":"DP-3","windows":2}]' \
+  '[{"address":"0x1111","class":"max-app","floating":true,"mapped":true,"hidden":false,"fullscreen":1,"workspace":{"id":1},"at":[-5000,-5000],"size":[800,600]},{"address":"0x2222","class":"fs-app","floating":true,"mapped":true,"hidden":false,"fullscreen":2,"workspace":{"id":1},"at":[-5000,-5000],"size":[800,600]}]'
+out=$(PLONK_RESCUE_STRANDED=on HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state-rescue-fs" PATH="$stub:$PATH" "$PLONK" 2>&1)
+grep -F 'address:0x1111' "$log" >/dev/null ||
+  fail "maximized (fullscreen:1) off-screen floating window must be rescued, log=$(cat "$log")"
+grep -F 'address:0x2222' "$log" >/dev/null &&
+  fail "exclusive fullscreen (fullscreen:2) window must NOT be rescued, log=$(cat "$log")"
+pass "rescue_stranded rescues maximized (fullscreen=1) and skips exclusive fullscreen (fullscreen=2)"
+
+# BUG-5: --watch singleton lock prevents two daemons from running on the same
+# STATE_DIR while still letting the first daemon's compact() acquire fd 9.
+if command -v flock >/dev/null && command -v socat >/dev/null; then
+  watch_state="$tmpdir/state-watch-singleton"
+  mkdir -p "$watch_state"
+  SOCK="$tmpdir/hypr/watchsig/.socket2.sock"
+  rm -f "$SOCK"
+  mkdir -p "$(dirname "$SOCK")"
+  write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
+    '[{"id":1,"name":"1","monitor":"eDP-1","windows":1}]' \
+    '[{"address":"0xa","workspace":{"id":1}}]'
+  socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sleep 2" &
+  soc_pid=$!
+  for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$watch_state" \
+    PLONK_SETTLE_US=50000 PATH="$stub:$PATH" "$PLONK" --watch >"$tmpdir/w1.out" 2>"$tmpdir/w1.err" &
+  w1_pid=$!
+  sleep 0.3
+  w2_err=$(XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$watch_state" \
+    PATH="$stub:$PATH" timeout 2 "$PLONK" --watch 2>&1)
+  w2_rc=$?
+  kill "$w1_pid" "$soc_pid" 2>/dev/null || true
+  wait "$w1_pid" "$soc_pid" 2>/dev/null || true
+  ((w2_rc == 0)) || fail "second --watch must exit 0, got rc=$w2_rc err=$w2_err"
+  grep -F 'already watching' <<<"$w2_err" >/dev/null ||
+    fail "second --watch must report already watching, got: $w2_err"
+  grep -F 'another plonk is compacting' "$tmpdir/w1.err" >/dev/null &&
+    fail "first watcher's compact() must not deadlock on watch lock, err=$(cat "$tmpdir/w1.err")"
+  pass "watch singleton lock blocks duplicate daemon without blocking compact()"
+fi
+
+# BUG-9: workspace titles containing glob metacharacters (* ? [) still trigger
+# names_doc rewrite when archiving vanished slots.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xb","workspace":{"id":1}}]'
+printf '%s\n' '{"1":"Home","4":"foo*bar"}' >"$names"
+WORKSPACE_NAMES_FILE="$names" PLONK_EMPTY_NAMES=archive run_plonk >/dev/null
+[[ $(jq -r '._plonk_archived_names[0].name // empty' "$names") == 'foo*bar' ]] ||
+  fail "title with glob metachar '*' must still archive and rewrite names file, got: $(cat "$names")"
+pass "names rewrite uses literal comparison for titles with glob characters"
+
+# BUG-11: monitoraddedv2 / monitorremovedv2 trigger compact in --watch mode.
+if command -v socat >/dev/null; then
+  SOCK="$tmpdir/hypr/watchsig/.socket2.sock"
+  rm -f "$SOCK"
+  monv2_calls="$tmpdir/monv2-calls"
+  printf '0\n' >"$monv2_calls"
+  write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
+    '[{"id":1,"name":"1","monitor":"eDP-1","windows":1}]' \
+    '[{"address":"0xa","workspace":{"id":1}}]'
+  sed -i 's#activeworkspace) #activeworkspace) n=$(cat "'"$monv2_calls"'"); echo $((n + 1)) >"'"$monv2_calls"'"; #' "$stub/hyprctl"
+  cat >"$tmpdir/monv2.sh" <<'EOF'
+#!/bin/sh
+sleep 0.3
+printf 'monitorremovedv2>>1,HDMI-A-1,LG\n'
+sleep 0.5
+EOF
+  socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sh '$tmpdir/monv2.sh'" &
+  soc_pid=$!
+  for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$tmpdir/state-monv2" \
+    PLONK_SETTLE_US=50000 PATH="$stub:$PATH" timeout 1.1 "$PLONK" --watch >/dev/null 2>&1 || true
+  kill "$soc_pid" 2>/dev/null || true
+  wait "$soc_pid" 2>/dev/null || true
+  # Startup compact reads activeworkspace twice (lines 315 & 332); monitorremovedv2
+  # must trigger a second compact round (>= 4 calls).
+  (( $(cat "$monv2_calls") >= 4 )) ||
+    fail "monitorremovedv2 must trigger a second compact round, active calls=$(cat "$monv2_calls")"
+  pass "watch triggers compact on monitoraddedv2 / monitorremovedv2"
+fi
+
+# TEST-4: Service.qml & manifest.json contract checks.
+QML="$ROOT/Service.qml"
+MANIFEST="$ROOT/manifest.json"
+[[ $(jq -r '.entryPoints.service' "$MANIFEST") == "Service.qml" ]] ||
+  fail "manifest.json entryPoints.service must be Service.qml"
+grep -Fq 'ownPlonkPath' "$QML" && grep -Fq 'restartHalted' "$QML" && grep -Fq 'target: "plonk"' "$QML" ||
+  fail "Service.qml missing required __sourceDir fallback, restart burst guard, or IpcHandler target"
+pass "Service.qml and manifest.json contract checks"
+
+# FEAT-2: skip= reserves workspace numbers in both config and env (never packed or overwritten).
+write_stub '{"id":5}' '[{"name":"eDP-1"}]' \
+  '[{"id":2,"name":"2","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":1},{"id":5,"name":"5","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xa","workspace":{"id":2}},{"address":"0xb","workspace":{"id":4}},{"address":"0xc","workspace":{"id":5}}]'
+PLONK_SKIP="2,9" HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state-skip" PATH="$stub:$PATH" "$PLONK" >/dev/null
+grep -F 'workspace = "2"' "$log" >/dev/null &&
+  fail "skipped workspace 2 must never be renumbered, log=$(cat "$log")"
+grep -F 'id = 2' "$log" >/dev/null &&
+  fail "nothing may land on skipped workspace 2, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "4", id = 1 })' "$log" >/dev/null ||
+  fail "workspace 4 should compact into 1, log=$(cat "$log")"
+grep -Fx 'dispatch hl.dsp.workspace.change_id({ workspace = "5", id = 3 })' "$log" >/dev/null ||
+  fail "workspace 5 should compact into 3 (skipping 2), log=$(cat "$log")"
+pass "skip= reserves workspace IDs from packing and landing"
+
+# FEAT-3: --version and --status (--json and plain text).
+ver_out=$("$PLONK" --version)
+[[ $ver_out == "plonk $(jq -r '.version' "$MANIFEST")" ]] ||
+  fail "--version must match manifest.json version, got: $ver_out"
+write_stub '{"id":5}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":1},{"id":5,"name":"5","monitor":"eDP-1","windows":0}]' \
+  '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":4}}]'
+status_json=$(PLONK_SKIP="2,9" HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state-status" PATH="$stub:$PATH" "$PLONK" --status --json)
+[[ $(jq -r '.version' <<<"$status_json") == "$(jq -r '.version' "$MANIFEST")" ]] ||
+  fail "status json version mismatch: $status_json"
+[[ $(jq -r '.active' <<<"$status_json") == 5 ]] || fail "status json active mismatch: $status_json"
+[[ $(jq -r '.first_gap' <<<"$status_json") == 3 ]] ||
+  fail "first_gap must skip reserved slot 2 and report 3, got: $status_json"
+[[ $(jq -c '.occupied' <<<"$status_json") == '[1,4]' ]] || fail "occupied mismatch: $status_json"
+[[ $(jq -c '.config.skip' <<<"$status_json") == '[2,9]' ]] || fail "skip list mismatch: $status_json"
+status_txt=$(PLONK_SKIP="2,9" HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state-status" PATH="$stub:$PATH" "$PLONK" --status)
+grep -F 'first gap: 3' <<<"$status_txt" >/dev/null || fail "plain --status missing first gap: $status_txt"
+pass "--version and --status [--json] report version, gaps, watch state, and config"
+
+# FEAT-4: timing/lock keys in ~/.config/plonk/config (with env override).
+mkdir -p "$XDG_CONFIG_HOME/plonk"
+cat >"$XDG_CONFIG_HOME/plonk/config" <<'EOF'
+settle_us=123456
+fill_delay_ms=450
+lock_wait=1.5
+reconnect_delay=2.5
+skip=8,10
+EOF
+cfg_json=$(env -u PLONK_SETTLE_US -u PLONK_FILL_DELAY_MS -u PLONK_LOCK_WAIT -u PLONK_RECONNECT_DELAY -u PLONK_SKIP \
+  HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" PLONK_STATE_DIR="$tmpdir/state-status" \
+  PATH="$stub:$PATH" "$PLONK" --status --json)
+[[ $(jq -r '.config.settle_us' <<<"$cfg_json") == 123456 ]] || fail "settle_us from config failed: $cfg_json"
+[[ $(jq -r '.config.fill_delay_ms' <<<"$cfg_json") == 450 ]] || fail "fill_delay_ms from config failed: $cfg_json"
+[[ $(jq -r '.config.lock_wait' <<<"$cfg_json") == 1.5 ]] || fail "lock_wait from config failed: $cfg_json"
+[[ $(jq -r '.config.reconnect_delay' <<<"$cfg_json") == 2.5 ]] || fail "reconnect_delay from config failed: $cfg_json"
+[[ $(jq -c '.config.skip' <<<"$cfg_json") == '[8,10]' ]] || fail "skip from config failed: $cfg_json"
+override_json=$(PLONK_FILL_DELAY_MS=9000 HOME="$tmpdir/home" WORKSPACE_NAMES_FILE="$names" \
+  PLONK_STATE_DIR="$tmpdir/state-status" PATH="$stub:$PATH" "$PLONK" --status --json)
+[[ $(jq -r '.config.fill_delay_ms' <<<"$override_json") == 5000 ]] ||
+  fail "env override must win and cap fill_delay_ms at 5000, got: $override_json"
+rm -f "$XDG_CONFIG_HOME/plonk/config"
+pass "config file supports settle_us, fill_delay_ms (capped), lock_wait, reconnect_delay, and skip"
+
+# FEAT-6: empty_active=fill falls back to nearest occupied workspace BELOW active
+# when the user emptied the highest workspace on that monitor.
+if command -v socat >/dev/null; then
+  SOCK="$tmpdir/hypr/watchsig/.socket2.sock"
+  rm -f "$SOCK"
+  write_stub '{"id":5}' '[{"name":"eDP-1"}]' \
+    '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1},{"id":5,"name":"5","monitor":"eDP-1","windows":0,"ispersistent":false}]' \
+    '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":3}}]'
+  socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sleep 0.6" &
+  soc_pid=$!
+  for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$tmpdir/state-fill-below" \
+    PLONK_EMPTY_ACTIVE=fill PLONK_FILL_DELAY_MS=0 PLONK_SETTLE_US=50000 \
+    PATH="$stub:$PATH" timeout 0.9 "$PLONK" --watch >/dev/null 2>&1 || true
+  kill "$soc_pid" 2>/dev/null || true
+  wait "$soc_pid" 2>/dev/null || true
+  grep -Fx 'dispatch hl.dsp.focus({ workspace = "3" })' "$log" >/dev/null ||
+    fail "empty_active=fill on highest workspace 5 must step back to nearest occupied below (3), log=$(cat "$log")"
+  pass "empty_active=fill falls back to nearest occupied workspace below on same monitor"
+fi
 
 echo "all tests passed"
