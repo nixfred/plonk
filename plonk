@@ -43,7 +43,7 @@
 # Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
-VERSION=1.5.0
+VERSION=1.5.1
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -317,6 +317,12 @@ declare -A OWN_MOVES=() OWN_DESTROYS=() OWN_WSMOVES=() OWN_CREATES=()
 # and pushed back. Kept across rounds so a window that will not move is given up
 # on (one warning) instead of being dispatched at on every event forever.
 declare -A RESCUE_TRIES=()
+
+# Numeric workspaces created empty during --watch (e.g. SUPER+N). They were
+# opened empty, not emptied under the user, so empty_active=fill must not yank
+# focus off them before keep_open=one pins them (or while they stay unused).
+# Pruned once the workspace gets a window or disappears.
+declare -A FRESH_EMPTY_WS=()
 
 clear_own_events() {
   OWN_MOVES=()
@@ -860,10 +866,21 @@ compact_unlocked() {
     return 0
   }
 
+  # Prune freshly-created empty workspaces once they gain a window or vanish.
+  if ((${#FRESH_EMPTY_WS[@]} > 0)); then
+    local fws_id fws_windows
+    for fws_id in "${!FRESH_EMPTY_WS[@]}"; do
+      fws_windows=$(jq -r --argjson a "$fws_id" '[.[] | select(.id == $a) | .windows] | first // -1' <<<"$workspaces")
+      if ((fws_windows != 0)); then
+        unset 'FRESH_EMPTY_WS[$fws_id]'
+      fi
+    done
+  fi
+
   active_windows=$(jq -r --argjson a "$active" '[.[] | select(.id == $a) | .windows] | first // 0' <<<"$workspaces")
   skip_target=0
   if ((keep_empty_active && active > 0 && active_windows == 0)); then
-    if [[ $EMPTY_ACTIVE == fill ]] && fill_under_user "$active"; then
+    if [[ $EMPTY_ACTIVE == fill && -z ${FRESH_EMPTY_WS[$active]+x} ]] && fill_under_user "$active"; then
       return 0
     fi
     skip_target=$active
@@ -1512,6 +1529,26 @@ watch_connection() {
     esac
   }
 
+  record_fresh_ws() { # ev payload
+    local ws_id
+    case "$1" in
+      createworkspace)
+        [[ $2 =~ ^[0-9]+$ ]] && FRESH_EMPTY_WS[$2]=1 || true
+        ;;
+      createworkspacev2)
+        ws_id=${2%%,*}
+        [[ $ws_id =~ ^[0-9]+$ ]] && FRESH_EMPTY_WS[$ws_id]=1 || true
+        ;;
+      destroyworkspace)
+        [[ $2 =~ ^[0-9]+$ ]] && unset 'FRESH_EMPTY_WS[$2]' || true
+        ;;
+      destroyworkspacev2)
+        ws_id=${2%%,*}
+        [[ $ws_id =~ ^[0-9]+$ ]] && unset 'FRESH_EMPTY_WS[$ws_id]' || true
+        ;;
+    esac
+  }
+
   # Settle for a bounded slice of WALL CLOCK (not "until the stream goes
   # idle"): Hyprland streams windowtitle events continuously (terminal title
   # spinners, browsers), so an idle-based read -t never returns and the
@@ -1533,7 +1570,10 @@ watch_connection() {
         # A hole that opens while we are settling must not be swallowed:
         # flag it so the loop below compacts again once this slice is over.
         *)
-          if is_compact_trigger "$extra_ev" && ! own_trigger "$extra_ev" "$extra_payload"; then need=1; fi
+          if is_compact_trigger "$extra_ev" && ! own_trigger "$extra_ev" "$extra_payload"; then
+            record_fresh_ws "$extra_ev" "$extra_payload"
+            need=1
+          fi
           ;;
       esac
     done
@@ -1603,7 +1643,10 @@ watch_connection() {
         fi
         ;;
       *)
-        if is_compact_trigger "$ev" && ! own_trigger "$ev" "$payload"; then need=1; fi
+        if is_compact_trigger "$ev" && ! own_trigger "$ev" "$payload"; then
+          record_fresh_ws "$ev" "$payload"
+          need=1
+        fi
         ;;
     esac
     # A pause set by openlayer can stick forever (daemon started while the

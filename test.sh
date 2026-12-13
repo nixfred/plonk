@@ -2089,6 +2089,81 @@ if command -v socat >/dev/null; then
   grep -Fx 'dispatch hl.dsp.focus({ workspace = "3" })' "$log" >/dev/null ||
     fail "empty_active=fill on highest workspace 5 must step back to nearest occupied below (3), log=$(cat "$log")"
   pass "empty_active=fill falls back to nearest occupied workspace below on same monitor"
+
+  # Regression 2026-12-13 (v1.5.1): SUPER+N creates a brand-new empty workspace 4
+  # above occupied 1..3. With empty_active=fill + keep_open=one, createworkspace
+  # MUST NOT yank focus back to 3; it must stay on 4 and pin it open. Once 4 has
+  # held a window and later empties via closewindow, fill fallback still steps
+  # back to 3.
+  SOCK="$tmpdir/hypr/watchsig/.socket2.sock"
+  rm -f "$SOCK"
+  state_new_ws="$tmpdir/state-new-ws"
+  rm -rf "$state_new_ws"
+  mkdir -p "$state_new_ws"
+  phase_file="$tmpdir/new-ws-phase"
+  printf '1\n' >"$phase_file"
+  : >"$log"
+  cat >"$stub/hyprctl" <<STUB
+#!/bin/bash
+phase=\$(cat "$phase_file" 2>/dev/null || echo 1)
+case "\$1" in
+  activeworkspace)
+    if [[ \$phase == 1 ]]; then printf '%s\n' '{"id":3}'
+    else printf '%s\n' '{"id":4}'; fi ;;
+  monitors)
+    if [[ \$phase == 1 ]]; then printf '%s\n' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":3}}]'
+    else printf '%s\n' '[{"name":"eDP-1","focused":true,"activeWorkspace":{"id":4}}]'; fi ;;
+  workspaces)
+    case "\$phase" in
+      1) printf '%s\n' '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' ;;
+      2) printf '%s\n' '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":0,"ispersistent":false}]' ;;
+      3) printf '%s\n' '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":1,"ispersistent":true}]' ;;
+      4) printf '%s\n' '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":0,"ispersistent":false}]' ;;
+    esac ;;
+  clients)
+    if [[ \$phase == 3 ]]; then
+      printf '%s\n' '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":2}},{"address":"0xc","workspace":{"id":3}},{"address":"0xd","workspace":{"id":4}}]'
+    else
+      printf '%s\n' '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":2}},{"address":"0xc","workspace":{"id":3}}]'
+    fi ;;
+  layers) printf '%s\n' '{}' ;;
+  dispatch) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  eval) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  keyword) printf '%s\n' "\$*" >>"$log"; echo ok ;;
+  *) echo "unexpected hyprctl \$1" >&2; exit 1 ;;
+esac
+STUB
+  chmod +x "$stub/hyprctl"
+  cat >"$tmpdir/new-ws-events.sh" <<EOF
+#!/bin/sh
+sleep 0.25
+printf '2\n' >"$phase_file"
+printf 'createworkspace>>4\ncreateworkspacev2>>4,4\nworkspace>>4\n'
+sleep 0.45
+printf '3\n' >"$phase_file"
+printf 'openwindow>>d,4,foot,shell\n'
+sleep 0.35
+printf '4\n' >"$phase_file"
+printf 'closewindow>>d\n'
+sleep 0.5
+EOF
+  socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sh '$tmpdir/new-ws-events.sh'" &
+  soc_pid=$!
+  for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$state_new_ws" \
+    PLONK_EMPTY_ACTIVE=fill PLONK_KEEP_OPEN=one PLONK_FILL_DELAY_MS=0 PLONK_SETTLE_US=50000 \
+    PATH="$stub:$PATH" timeout 1.9 "$PLONK" --watch >/dev/null 2>&1 || true
+  kill "$soc_pid" 2>/dev/null || true
+  wait "$soc_pid" 2>/dev/null || true
+  # Phase 2 must pin workspace 4 BEFORE any focus jump; phase 3 must unpin it;
+  # phase 4 must step back to 3 only after workspace 4 was occupied and emptied.
+  pin_line=$(grep -nF 'workspace = "4", persistent = true' "$log" | head -n1 | cut -d: -f1)
+  unpin_line=$(grep -nF 'workspace = "4", persistent = false' "$log" | head -n1 | cut -d: -f1)
+  focus_line=$(grep -nFx 'dispatch hl.dsp.focus({ workspace = "3" })' "$log" | head -n1 | cut -d: -f1)
+  [[ -n $pin_line ]] || fail "newly created workspace 4 must be pinned by keep_open=one, log=$(cat "$log")"
+  [[ -n $unpin_line && $unpin_line -gt $pin_line ]] || fail "used workspace 4 must be unpinned after openwindow, log=$(cat "$log")"
+  [[ -n $focus_line && $focus_line -gt $unpin_line ]] || fail "empty_active=fill must jump to 3 ONLY after workspace 4 was used and emptied (not on createworkspace), log=$(cat "$log")"
+  pass "createworkspace stays on new clean workspace (pinned by keep_open=one) and only fills after real emptying"
 fi
 
 echo "all tests passed"
