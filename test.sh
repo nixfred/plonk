@@ -2209,6 +2209,34 @@ for bad_ws in "$(jq -c '. + .' <<<"$edge_ws")" "$(jq -c '.[0].windows = null' <<
 done
 pass "duplicate, incomplete, fractional or concatenated snapshots fail before any changes"
 
+# A failed monitor query must not expose the empty slot another head owns.
+for bad_mon in 'null' '[{}]' '[{"name":"A","activeWorkspace":{"id":"2"}}]' \
+               '[{"name":"A"},{"name":"A"}]' '[] []'; do
+  write_stub '{"id":1}' "$bad_mon" "$HOLE_SITTING" "$HOLE_CLIENTS"
+  for mode in --notify --dry-run --status; do
+    if NOTIFY_LOG="$nlog" PLONK_RENUMBER=move run_plonk "$mode" >"$tmpdir/out" 2>"$tmpdir/err"; then
+      fail "$mode accepted an invalid monitor response: $bad_mon"
+    fi
+    grep -Fq 'could not read monitors' "$tmpdir/err" || fail "missing monitor error"
+    [[ ! -s $log && ! -s $tmpdir/out ]] || fail "invalid monitor response changed the layout"
+  done
+done
+pass "invalid monitor data cannot expose a visible workspace as a gap"
+
+for no_heads in '[]' '[{"name":"eDP-1","disabled":true}]'; do
+  write_stub '{"id":1}' "$no_heads" "$HOLE_SITTING" "$HOLE_CLIENTS"
+  json=$(PLONK_RENUMBER=move run_plonk --status --json)
+  jq -e '.first_gap == null' <<<"$json" >/dev/null || fail "gap reported with all outputs off"
+  out=$(PLONK_RENUMBER=move run_plonk)
+  [[ -z $out && ! -s $log ]] || fail "compacted while all outputs were off"
+done
+pass "a desktop with no enabled outputs stays untouched"
+
+write_stub '{"id":1} null' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+if run_plonk --status --json >"$tmpdir/out" 2>"$tmpdir/err"; then fail "accepted concatenated active workspace data"; fi
+grep -Fq 'could not read active workspace' "$tmpdir/err" || fail "missing active workspace error"
+pass "a second active workspace response invalidates the snapshot"
+
 # Moving only one of two windows would free the slot on paper, exposing the
 # other window to a merge. Failure must not generate an all-clear notification.
 two_ws=$(jq -c '.[0].windows = 2' <<<"$edge_ws")
@@ -2330,5 +2358,34 @@ XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_SETTLE_US=2
 [[ $rc == 124 ]] || fail "watch exited on a split event: $(cat "$tmpdir/split.err")"
 grep -Fq 'change_id({ workspace = "3", id = 2 })' "$log" || fail "lost event across settle deadline"
 pass "watch reassembles socket events split across a read timeout"
+
+# The first snapshot fails, then becomes valid without another event.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+sed -i "s|clients) |clients) if [[ ! -e '$tmpdir/first-read' ]]; then touch '$tmpdir/first-read'; echo null; exit 0; fi; |" "$stub/hyprctl"
+socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sleep 1.5" &
+for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+rc=0
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PATH="$stub:$PATH" \
+  timeout 1.7 "$PLONK" --watch >/dev/null 2>"$tmpdir/transient.err" || rc=$?
+[[ $rc == 124 ]] || fail "watch exited on a transient read error: $(cat "$tmpdir/transient.err")"
+grep -Fq 'could not read clients' "$tmpdir/transient.err" || fail "missing transient error"
+[[ $(grep -Fc 'change_id({ workspace = "3", id = 2 })' "$log") == 1 ]] ||
+  fail "one failed snapshot must retry once on the silent socket"
+pass "watch retries transient snapshot failures without another event"
+
+# Repeated immediate EOF must not reset the delay on every connect.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+timeout 3.3 socat UNIX-LISTEN:"$SOCK",fork,unlink-early OPEN:/dev/null,rdonly 2>"$tmpdir/listener.err" &
+server_pid=$!
+for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+rc=0
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PATH="$stub:$PATH" \
+  timeout 2.9 "$PLONK" --watch >/dev/null 2>"$tmpdir/retry.err" || rc=$?
+wait "$server_pid" || [[ $? == 124 ]] || fail "test listener failed: $(cat "$tmpdir/listener.err")"
+[[ $rc == 124 && $(grep -Fc 'event socket closed' "$tmpdir/retry.err") == 1 ]] ||
+  fail "the same disconnect should warn once: $(cat "$tmpdir/retry.err")"
+[[ $(grep -Fc 'change_id({ workspace = "3", id = 2 })' "$log") == 2 ]] ||
+  fail "unexpected connection count before the third attempt: $(cat "$log")"
+pass "a listener that keeps hanging up gets backoff and one warning"
 
 echo "all tests passed"

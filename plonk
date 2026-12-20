@@ -43,7 +43,7 @@
 # Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
-VERSION=1.5.2
+VERSION=1.5.3
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -389,12 +389,23 @@ read_clients() {
 }
 
 read_active_id() {
-  hyprctl activeworkspace -j 9>&- | jq -er '.id | select(type == "number" and . == floor)'
+  hyprctl activeworkspace -j 9>&- | jq -ers 'select(length == 1) | .[0].id | select(type == "number" and . == floor)'
 }
 
+# Never mistake a failed monitor query for an empty desktop. That would
+# make an empty workspace visible on a second screen look free to fill.
 read_monitors() {
   hyprctl monitors -j 9>&- | jq -ces '
-    select(length == 1) | .[0] | select(type == "array" and all(.[]; type == "object"))'
+    select(length == 1) | .[0]
+    | select(type == "array" and all(.[]; type == "object" and
+        (.disabled == null or (.disabled | type == "boolean"))))
+    | map(select(.disabled != true))
+    | select(all(.[];
+        (.name | type == "string" and length > 0) and
+        (if has("activeWorkspace") then
+           (.activeWorkspace.id | type == "number" and . == floor)
+         else true end)))
+    | select((unique_by(.name) | length) == length)'
 }
 
 # Both --status and compaction must agree on which numbers are available.
@@ -406,7 +417,7 @@ workspace_rows() { # workspaces monitors active [names]
       --arg group "$GROUP_MONITORS" --arg mode "$RENUMBER" --argjson status "$status_mode" '
     .[0] as $ws | .[1] as $mon | .[2] as $names
     | (if ($names._auto | type) == "array" then $names._auto else [] end) as $auto
-    | ([$mon[] | select(.disabled != true)] | sort_by([.x // 0, .y // 0, .name // ""])) as $screens
+    | ($mon | sort_by([.x // 0, .y // 0, .name])) as $screens
     | [$screens[] | .activeWorkspace.id? // empty | select(type == "number" and . > 0)] as $shown
     | [$screens[].name] as $order
     # A monitor may have switched onto a new slot after the workspace
@@ -491,12 +502,18 @@ compact_unlocked() {
     echo "plonk: could not read workspaces" >&2
     return 1
   fi
-  monitors=$(read_monitors 2>/dev/null) || monitors='[]'
+  if ! monitors=$(read_monitors 2>/dev/null); then
+    echo "plonk: could not read monitors" >&2
+    return 1
+  fi
+  # With all displays off, wait for a monitor event before changing state.
+  [[ $monitors != '[]' ]] || return 0
   # Re-sample focus after collecting the non-atomic snapshots. Read the name
   # and window count together, falling back to the matching workspace row.
   local focus_row
   if ! active_json=$(hyprctl activeworkspace -j 2>/dev/null 9>&-) ||
-     ! focus_row=$(jq -er --argjson ws "$workspaces" '
+     ! focus_row=$(jq -ers --argjson ws "$workspaces" '
+        select(length == 1) | .[0] |
         .id as $a | select($a | type == "number" and . == floor)
         | ([$ws[] | select(.id == $a)] | first) as $row
         | [$a, ($row.windows // 0), (if (.name // "") == "" then ($row.name // "") else .name end)]
@@ -1444,10 +1461,9 @@ watch_connection() {
   sock="${dir}/${inst}/.socket2.sock"
 
   socket_live() {
-    local candidate_sock=$1 candidate_inst mon_out
+    local candidate_sock=$1 candidate_inst
     candidate_inst=$(basename "$(dirname "$candidate_sock")")
-    mon_out=$(HYPRLAND_INSTANCE_SIGNATURE=$candidate_inst hyprctl monitors -j 2>/dev/null) &&
-      jq -e 'type == "array"' >/dev/null 2>&1 <<<"$mon_out"
+    HYPRLAND_INSTANCE_SIGNATURE=$candidate_inst read_monitors >/dev/null 2>&1
   }
 
   if [[ -z $inst || ! -S $sock ]] || ! socket_live "$sock"; then
@@ -1460,7 +1476,10 @@ watch_connection() {
       fi
     done < <(find "$dir" -maxdepth 2 -name '.socket2.sock' -type s -printf '%T@ %p\n' 2>/dev/null | sort -nr)
   fi
-  [[ -n ${sock:-} && -S $sock ]] || { echo "plonk: Hyprland event socket not found (${sock:-$dir})" >&2; return 1; }
+  if [[ -z ${sock:-} || ! -S $sock ]]; then
+    issue="Hyprland event socket not found (${sock:-$dir})"
+    return 1
+  fi
   # hyprctl follows HYPRLAND_INSTANCE_SIGNATURE. If we found the socket by
   # search (Hyprland restarted under a daemon that outlived it), point hyprctl
   # at that same instance or every compact fails with "Couldn't connect".
@@ -1470,6 +1489,7 @@ watch_connection() {
     echo "plonk: using Hyprland instance $found_inst" >&2
   fi
   local paused=0 line partial='' need rounds move_addr move_rest move_dst ws_id last_self_check read_rc retry_delay
+  local retry_at=0 retry_us=500000
 
   # A read timeout can split a socket event at any byte. Keep its prefix
   # across the settle/idle boundary; only a complete line is an event.
@@ -1482,6 +1502,15 @@ watch_connection() {
     fi
     line=$partial$part
     partial=''
+  }
+
+  # Use the same absolute deadline for every read in a burst. Unrelated
+  # traffic must not postpone a retry or extend the settle window.
+  read_until() {
+    local left=$(( $1 - ${EPOCHREALTIME//[.,]/} ))
+    ((left > 0)) || return 142
+    printf -v left '%d.%06d' $((left / 1000000)) $((left % 1000000))
+    read_event -t "$left"
   }
 
   own_trigger() {
@@ -1565,14 +1594,8 @@ watch_connection() {
   # Bound settling by wall time even on a continuous windowtitle stream.
   # Real triggers received while settling schedule a second round.
   drain() {
-    local budget_us=$SETTLE_US now left
-    local deadline=$(( ${EPOCHREALTIME//[.,]/} + budget_us ))
-    while :; do
-      now=${EPOCHREALTIME//[.,]/}
-      left=$((deadline - now))
-      ((left > 0)) || break
-      printf -v left '%d.%06d' $((left / 1000000)) $((left % 1000000))
-      read_event -t "$left" || break
+    local deadline=$(( ${EPOCHREALTIME//[.,]/} + SETTLE_US ))
+    while read_until "$deadline"; do
       handle_event
     done
   }
@@ -1586,12 +1609,14 @@ watch_connection() {
   # snapshot are buffered on this fd and cannot fall through a startup gap.
   # Close the watch singleton lock fd (8) inside the socat subshell so a
   # lingering child never keeps the daemon lock alive.
-  WATCH_CONNECTED=1
+  opened_at=$SECONDS
   exec {event_fd}< <(exec 8>&-; socat -u UNIX-CONNECT:"$sock" -)
   EVENT_FD=$event_fd
   SOCAT_PID=$!
 
   run_pending_compacts() {
+    ((retry_at <= ${EPOCHREALTIME//[.,]/})) || return 0
+    retry_at=0
     restart_if_updated
     if ((need && paused)); then overlay_open || paused=0; fi
     rounds=0
@@ -1602,7 +1627,15 @@ watch_connection() {
       # Compact immediately. The old pre-drain imposed a guaranteed 250 ms
       # delay; the post-drain still catches any event that races this snapshot
       # and schedules another bounded round.
-      compact || true
+      # A snapshot can fail during hotplug without any further events.
+      # Keep the socket open and retry after 0.5, 1, 2 ... 30 seconds.
+      if ! compact; then
+        need=1
+        retry_at=$(( ${EPOCHREALTIME//[.,]/} + retry_us ))
+        retry_us=$((retry_us < 15000000 ? retry_us * 2 : 30000000))
+        return 0
+      fi
+      retry_us=500000
       ((COMPACT_LOCK_SKIPPED)) && need=1
       drain
       clear_own_events
@@ -1620,9 +1653,13 @@ watch_connection() {
     if ((need)); then
       # Retry deferred work even on a silent socket. A missed closelayer
       # must not strand a pending compact behind the switcher forever.
-      retry_delay=0.5
-      ((paused)) && retry_delay=1
-      read_event -t "$retry_delay" || read_rc=$?
+      if ((retry_at)); then
+        read_until "$retry_at" || read_rc=$?
+      else
+        retry_delay=0.5
+        ((paused)) && retry_delay=1
+        read_event -t "$retry_delay" || read_rc=$?
+      fi
       if ((read_rc > 128)); then
         last_self_check=$SECONDS
         run_pending_compacts
@@ -1637,7 +1674,7 @@ watch_connection() {
     # overlay was up, closelayer missed). Keep pending work while paused,
     # but do not fork stat, hyprctl and jq for every windowtitle event.
     # A real closelayer clears paused above and runs immediately.
-    if (((need && !paused) || SECONDS != last_self_check)); then
+    if (((need && !paused && !retry_at) || SECONDS != last_self_check)); then
       last_self_check=$SECONDS
       run_pending_compacts
     fi
@@ -1687,9 +1724,8 @@ restart_if_updated() {
   exec "$SELF_PATH" "${SELF_ARGS[@]}"
 }
 
-WATCH_CONNECTED=0
 watch() {
-  local delay backoff=1 watch_lock_dir
+  local delay backoff=1 watch_lock_dir opened_at issue last_issue=''
   command -v socat >/dev/null || { echo "plonk: socat not found (needed for --watch)" >&2; return 1; }
   # Single-instance watch lock on a dedicated directory inode under $STATE_DIR
   # (separate from $STATE_DIR itself so it never collides with compact()'s fd 9
@@ -1721,11 +1757,18 @@ watch() {
   while true; do
     restart_if_updated
     read_config
-    WATCH_CONNECTED=0
+    opened_at=-1
+    issue='event socket closed; reconnecting'
     watch_connection || true
-    if ((WATCH_CONNECTED)); then
-      echo "plonk: event socket closed; reconnecting" >&2
+    # Merely opening a socket does not imply a healthy connection. A
+    # stale listener can immediately close every connection we make.
+    if ((opened_at >= 0 && SECONDS - opened_at >= 5)); then
       backoff=1
+      last_issue=''
+    fi
+    if [[ $issue != "$last_issue" ]]; then
+      echo "plonk: $issue" >&2
+      last_issue=$issue
     fi
     if [[ -n $RECONNECT_DELAY ]]; then
       delay=$RECONNECT_DELAY
@@ -1760,7 +1803,10 @@ show_status() {
     echo "plonk: could not read workspaces" >&2
     return 1
   fi
-  monitors=$(read_monitors 2>/dev/null) || monitors='[]'
+  if ! monitors=$(read_monitors 2>/dev/null); then
+    echo "plonk: could not read monitors" >&2
+    return 1
+  fi
   if names_file_usable; then
     names=$(jq -ces 'select(length == 1) | .[0] | select(type == "object")' "$NAMES_FILE" 2>/dev/null) || names=''
   fi
@@ -1773,7 +1819,7 @@ show_status() {
     [[ $id =~ ^[1-9][0-9]*$ ]] || continue
     if [[ $role != named && $wins != 0 ]]; then occupied+=("$id"); fi
     if [[ $role != vacant ]]; then skip_or_blocked[$id]=1; fi
-    if [[ $role == pack && -z ${SKIP_IDS[$id]+x} ]]; then max_occ=$id; fi
+    if [[ $monitors != '[]' && $role == pack && -z ${SKIP_IDS[$id]+x} ]]; then max_occ=$id; fi
   done <<<"$layout"
   if ((${#skip_list[@]} > 1)); then
     mapfile -t skip_list < <(printf '%s\n' "${skip_list[@]}" | sort -n)
