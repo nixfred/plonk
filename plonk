@@ -43,7 +43,7 @@
 # Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
-VERSION=1.5.1
+VERSION=1.5.2
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -167,7 +167,7 @@ read_config() {
   keep=${PLONK_KEEP_OPEN:-$f_keep}
   rescue=${PLONK_RESCUE_STRANDED:-$f_rescue}
   group=${PLONK_GROUP_MONITORS:-$f_group}
-  skip=${PLONK_SKIP:-$f_skip}
+  skip=${PLONK_SKIP-$f_skip}
   settle=${PLONK_SETTLE_US:-$f_settle}
   fill=${PLONK_FILL_DELAY_MS:-$f_fill}
   lock_w=${PLONK_LOCK_WAIT:-$f_lock}
@@ -220,35 +220,38 @@ read_config() {
   fi
   if [[ -z $settle ]]; then
     SETTLE_US=250000
-  elif [[ $settle =~ ^[0-9]+$ ]]; then
-    SETTLE_US=$settle
+  elif [[ $settle =~ ^0*([0-9]{1,15})$ ]]; then
+    # Bash arithmetic interprets leading zeroes as octal. Keep room for
+    # EPOCHREALTIME when forming the absolute deadline in drain().
+    SETTLE_US=${BASH_REMATCH[1]}
   else
     config_warn "invalid settle_us '$settle' (want non-negative integer); using 250000"
     SETTLE_US=250000
   fi
   if [[ -z $fill ]]; then
     FILL_DELAY_MS=300
-  elif [[ $fill =~ ^[0-9]+$ ]]; then
-    FILL_DELAY_MS=$fill
-    ((FILL_DELAY_MS > 5000)) && FILL_DELAY_MS=5000
+  elif [[ $fill =~ ^0*([0-9]+)$ ]]; then
+    FILL_DELAY_MS=${BASH_REMATCH[1]}
+    # Check length first so even a very large value cannot wrap around.
+    ((${#FILL_DELAY_MS} > 4 || FILL_DELAY_MS > 5000)) && FILL_DELAY_MS=5000
   else
     config_warn "invalid fill_delay_ms '$fill' (want non-negative integer); using 300"
     FILL_DELAY_MS=300
   fi
   if [[ -z $lock_w ]]; then
     LOCK_WAIT=3
-  elif [[ $lock_w =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-    LOCK_WAIT=$lock_w
+  elif [[ $lock_w =~ ^0*([0-9]+(\.[0-9]+)?)$ ]]; then
+    LOCK_WAIT=${BASH_REMATCH[1]}
   else
     config_warn "invalid lock_wait '$lock_w' (want number); using 3"
     LOCK_WAIT=3
   fi
   if [[ -z $reconn ]]; then
     RECONNECT_DELAY=''
-  elif [[ $reconn =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
-    RECONNECT_DELAY=$reconn
+  elif [[ $reconn == *[1-9]* && $reconn =~ ^0*([0-9]+(\.[0-9]+)?)$ ]]; then
+    RECONNECT_DELAY=${BASH_REMATCH[1]}
   else
-    config_warn "invalid reconnect_delay '$reconn' (want number); using backoff"
+    config_warn "invalid reconnect_delay '$reconn' (want positive seconds); using backoff"
     RECONNECT_DELAY=''
   fi
 }
@@ -356,10 +359,88 @@ lua_escape() {
 state_dir_ok() {
   [[ -n $STATE_DIR && ! -L $STATE_DIR ]] || return 1
   if [[ ! -d $STATE_DIR ]]; then
+    ((dry == 0 && status_mode == 0)) || return 1
     mkdir -p "$STATE_DIR" 2>/dev/null || return 1
     chmod 700 "$STATE_DIR" 2>/dev/null || true
   fi
   [[ -d $STATE_DIR && ! -L $STATE_DIR ]]
+}
+
+# Validate the entire snapshot before planning. A partial row or duplicate ID
+# can otherwise look like a free slot, even when jq parsed the array just fine.
+read_workspaces() {
+  hyprctl workspaces -j 9>&- | jq -ces '
+    select(length == 1) | .[0] | select(type == "array")
+    | select(all(.[];
+        (.id | type == "number" and . == floor) and
+        (.id <= 0 or (
+          (.windows | type == "number" and . >= 0 and . == floor) and
+          (.name | type == "string") and
+          (.monitor | type == "string" and (test("[\t\r\n]") | not)) and
+          (.ispersistent == null or (.ispersistent | type == "boolean"))))))
+    | select((unique_by(.id) | length) == length)'
+}
+
+read_clients() {
+  hyprctl clients -j 9>&- | jq -ces '
+    select(length == 1) | .[0] | select(type == "array")
+    | select(all(.[]; type == "object" and
+        (.workspace.id == null or (.workspace.id | type == "number" and . == floor))))'
+}
+
+read_active_id() {
+  hyprctl activeworkspace -j 9>&- | jq -er '.id | select(type == "number" and . == floor)'
+}
+
+read_monitors() {
+  hyprctl monitors -j 9>&- | jq -ces '
+    select(length == 1) | .[0] | select(type == "array" and all(.[]; type == "object"))'
+}
+
+# Both --status and compaction must agree on which numbers are available.
+# Produce one ordered snapshot (id, role, windows, monitor) in one jq pass.
+# Keep monitor names intact, including spaces and backslashes.
+workspace_rows() { # workspaces monitors active [names]
+  local names=${4:-'{}'}
+  printf '%s\n' "$1" "$2" "$names" | jq -rs --argjson active "$3" \
+      --arg group "$GROUP_MONITORS" --arg mode "$RENUMBER" --argjson status "$status_mode" '
+    .[0] as $ws | .[1] as $mon | .[2] as $names
+    | (if ($names._auto | type) == "array" then $names._auto else [] end) as $auto
+    | ([$mon[] | select(.disabled != true)] | sort_by([.x // 0, .y // 0, .name // ""])) as $screens
+    | [$screens[] | .activeWorkspace.id? // empty | select(type == "number" and . > 0)] as $shown
+    | [$screens[].name] as $order
+    # A monitor may have switched onto a new slot after the workspace
+    # query. Do not move windows onto that head while the snapshots differ.
+    | ($ws + [$shown[] as $id | select($id != $active and all($ws[]; .id != $id))
+              | {id:$id, name:"", windows:0, monitor:""}])
+    | (if $group == "on" and $status == 0 then
+         sort_by(.monitor as $m | [($order | index($m) // ($order | length)), .id])
+       else sort_by(.id) end)
+    | .[] | select(.id > 0)
+    | .id as $id | ($id | tostring) as $key
+    | (if (.name | test("^[0-9]+$") | not) then "named"
+       elif .ispersistent == true then "reserved"
+       elif .windows > 0 then "pack"
+       # A typed label reserves a live empty slot. Automatic labels never do.
+       elif $id == $active or
+            (($names[$key] | type == "string" and test("\\S")) and ($auto | index($key)) == null)
+         then "reserved"
+       # Only change_id can move an empty workspace visible on another head.
+       elif ($shown | index($id)) != null then
+         if $mode == "change_id" then "pack" else "reserved" end
+       # A grouped plan must not wait on an invisible slot nobody will vacate.
+       elif $group == "on" then "reserved"
+       else "vacant" end) as $role
+    | "\($id)\t\($role)\t\(.windows)\t\(.monitor)"'
+}
+
+# The names document belongs to another program. Skip symlinks, oversized
+# files and FIFOs (opening a FIFO could block the watcher indefinitely).
+names_file_usable() {
+  local size
+  [[ -f $NAMES_FILE && ! -L $NAMES_FILE ]] || return 1
+  size=$(stat -c %s -- "$NAMES_FILE" 2>/dev/null) || return 1
+  (( size <= ${PLONK_NAMES_MAX_BYTES:-1048576} ))
 }
 
 # Only one plonk at a time: the SUPER+MINUS manual run and the --watch
@@ -371,13 +452,12 @@ state_dir_ok() {
 # review #2941). The lock lives exactly as long as one compact: fd 9 is
 # closed on the way out (a long-lived daemon must not keep holding it).
 compact() {
-  local rc=0 lock_wait
+  local rc=0
   read_config
-  lock_wait=$LOCK_WAIT
   COMPACT_LOCK_SKIPPED=0
   if state_dir_ok && command -v flock >/dev/null; then
     if { exec 9<"$STATE_DIR"; } 2>/dev/null; then
-      if ! flock -w "$lock_wait" 9 2>/dev/null; then
+      if ! flock -w "$LOCK_WAIT" 9 2>/dev/null; then
         { exec 9>&-; } 2>/dev/null || true
         COMPACT_LOCK_SKIPPED=1
         echo "plonk: another plonk is compacting; skipping" >&2
@@ -396,33 +476,36 @@ compact() {
 }
 
 compact_unlocked() {
-  local active active_json active_name active_is_named active_is_persistent snapshot_active current_active clients fresh_clients workspaces monitors new_active moves target active_seen ws mon active_windows skip_target names_warned=''
-  read_config
-  active=$(hyprctl activeworkspace -j 2>/dev/null 9>&- | jq -r '.id' 2>/dev/null || true)
-  [[ $active =~ ^-?[0-9]+$ ]] || { echo "plonk: could not read active workspace" >&2; return 1; }
+  local active active_json active_name active_is_named clients fresh_clients workspaces monitors new_active
+  local moves target active_seen ws mon active_windows skip_target current_active names_warned='' move_failed=0
+  if ! active=$(read_active_id 2>/dev/null) || [[ ! $active =~ ^-?[0-9]+$ ]]; then
+    echo "plonk: could not read active workspace" >&2
+    return 1
+  fi
 
-  if ! clients=$(hyprctl clients -j 2>/dev/null 9>&-) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$clients"; then
+  if ! clients=$(read_clients 2>/dev/null); then
     echo "plonk: could not read clients" >&2
     return 1
   fi
-  if ! workspaces=$(hyprctl workspaces -j 2>/dev/null 9>&-) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$workspaces"; then
+  if ! workspaces=$(read_workspaces 2>/dev/null); then
     echo "plonk: could not read workspaces" >&2
     return 1
   fi
-  if ! monitors=$(hyprctl monitors -j 2>/dev/null 9>&-) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$monitors"; then
-    monitors='[]'
+  monitors=$(read_monitors 2>/dev/null) || monitors='[]'
+  # Re-sample focus after collecting the non-atomic snapshots. Read the name
+  # and window count together, falling back to the matching workspace row.
+  local focus_row
+  if ! active_json=$(hyprctl activeworkspace -j 2>/dev/null 9>&-) ||
+     ! focus_row=$(jq -er --argjson ws "$workspaces" '
+        .id as $a | select($a | type == "number" and . == floor)
+        | ([$ws[] | select(.id == $a)] | first) as $row
+        | [$a, ($row.windows // 0), (if (.name // "") == "" then ($row.name // "") else .name end)]
+        | @tsv' <<<"$active_json" 2>/dev/null) ||
+     [[ $focus_row == *$'\n'* ]]; then
+    echo "plonk: could not re-read active workspace" >&2
+    return 1
   fi
-  # The four hyprctl reads are not atomic. Re-sample focus after the slower
-  # snapshots so the empty-active guard is based on where the user is now,
-  # not where they were before clients/workspaces were collected.
-  active_json=$(hyprctl activeworkspace -j 2>/dev/null 9>&- || true)
-  snapshot_active=$(jq -r '.id // empty' <<<"$active_json" 2>/dev/null || true)
-  [[ $snapshot_active =~ ^-?[0-9]+$ ]] || { echo "plonk: could not re-read active workspace" >&2; return 1; }
-  active=$snapshot_active
-  active_name=$(jq -r '.name // empty' <<<"$active_json" 2>/dev/null || true)
-  if [[ -z $active_name ]]; then
-    active_name=$(jq -r --argjson a "$active" '[.[] | select(.id == $a) | .name // empty] | first // empty' <<<"$workspaces" 2>/dev/null || true)
-  fi
+  IFS=$'\t' read -r active active_windows active_name <<<"$focus_row"
   active_is_named=0
   if [[ -n $active_name && ! $active_name =~ ^[0-9]+$ ]]; then
     active_is_named=1
@@ -531,35 +614,21 @@ compact_unlocked() {
   rescue_stranded
 
   local -A taken=() blocked=()
-  while IFS= read -r id; do
-    [[ $id =~ ^[0-9]+$ ]] && taken[$id]=1
-  done < <(jq -r '.[] | select(.id > 0) | .id' <<<"$workspaces")
-  # Under renumber=move, an EMPTY workspace another monitor is showing right now
-  # cannot be renumbered (no windows to carry) and is NOT a hole: landing there
-  # would merge windows into it and then drag it off that head. Under change_id,
-  # it participates in the pack loop directly (unless persistent or custom-titled)
-  # so it must NOT also be in blocked (otherwise grouped mode bounces it up/down
-  # and non-grouped mode skips the slot it just vacated).
-  if [[ $RENUMBER != change_id ]]; then
-    while IFS= read -r id; do
-      [[ $id =~ ^[0-9]+$ && $id != "$active" ]] && blocked[$id]=1
-    done < <(jq -r --argjson ws "$workspaces" '.[]? | select(.focused != true) | .activeWorkspace.id? // empty
-        | select(. > 0) | . as $id | ($ws | map(select(.id == $id)) | first // {windows: 0}) | select(.windows == 0) | $id' <<<"$monitors" 2>/dev/null)
-  fi
-  # Named workspaces keep a numeric id. Never land on those — change_id would
-  # fail (id taken, rc=0) and the window-move fallback would merge into them.
-  while IFS= read -r id; do
-    [[ $id =~ ^[0-9]+$ ]] && blocked[$id]=1
-  done < <(jq -r '.[] | select(.id > 0 and ((.name // "") | test("^[0-9]+$") | not)) | .id' <<<"$workspaces")
 
-  move_windows() { # src dst
-    local src=$1 dst=$2 bare addr moved_addr
+  move_windows() { # src dst expected_window_count
+    local src=$1 dst=$2 expected=$3 bare addr moved_addr rows
     local -a addrs=() moved_addrs=()
-    while IFS= read -r addr; do
-      [[ $addr =~ ^0x[0-9a-fA-F]+$ ]] || continue
-      addrs+=("$addr")
-    done < <(jq -r --argjson w "$src" '.[] | select(.workspace.id == $w and .pinned != true) | .address' <<<"$clients")
-    ((${#addrs[@]} > 0)) || return 1
+    # The clients and workspaces calls can straddle an open/close. Never
+    # move only a subset and then treat the source as free. A pinned window
+    # may be counted on its current workspace but never travels with it.
+    rows=$(jq -er --argjson w "$src" --argjson n "$expected" '
+      map(select(.workspace.id == $w)) as $all
+      | $all | map(select(.pinned != true) | .address)
+      | select(length > 0 and length <= $n and ($all | length) >= $n)
+      | select(all(.[]; type == "string" and test("\\A0x[0-9a-fA-F]+\\z")))
+      | select((unique | length) == length)
+      | .[]' <<<"$clients") || return 1
+    mapfile -t addrs <<<"$rows"
     OWN_DESTROYS[$src]=1
     OWN_CREATES[$dst]=1
     for addr in "${addrs[@]}"; do
@@ -572,7 +641,8 @@ compact_unlocked() {
           bare=${moved_addr#0x}
           OWN_MOVES["${bare,,},$src"]=1
           hypr_dispatch "hl.dsp.window.move({ window = \"address:$moved_addr\", workspace = \"$src\", follow = false })" \
-            movetoworkspacesilent "$src,address:$moved_addr" || true
+            movetoworkspacesilent "$src,address:$moved_addr" ||
+            echo "plonk: could not roll back window $moved_addr to workspace $src" >&2
         done
         return 1
       fi
@@ -597,17 +667,6 @@ compact_unlocked() {
       sort -z -nr | tail -z -n +21 | cut -z -d ' ' -f 2- | xargs -0 -r rm -f --
   }
 
-  # The names file is user-writable config that another program owns. Only a
-  # plain regular file of sane size is ever opened: a symlink is never
-  # followed, a FIFO never read (jq would block the watcher forever), and an
-  # oversized file never parsed (marketplace review #2941).
-  names_file_usable() {
-    local size
-    [[ -f $NAMES_FILE && ! -L $NAMES_FILE ]] || return 1
-    size=$(stat -c %s -- "$NAMES_FILE" 2>/dev/null) || return 1
-    (( size <= ${PLONK_NAMES_MAX_BYTES:-1048576} ))
-  }
-
   # Carry a workspace-names.json title (nixfred.workspace-names plugin, keyed
   # by workspace id) from src to dst so labels never land on the wrong number.
   # Atomic write like the workspace-name tool; no-op without file/name.
@@ -628,7 +687,7 @@ compact_unlocked() {
     # arriving on a slot leaves whatever title is there alone — titles are
     # sticky to the slot and plonk never deletes one on its own (2026-08-22:
     # the "clear stale label" experiment wiped Fred's names; never again).
-    if ! jq -e 'type == "object"' "$NAMES_FILE" >/dev/null 2>&1; then
+    if ! jq -es 'length == 1 and (.[0] | type == "object")' "$NAMES_FILE" >/dev/null 2>&1; then
       # Unreadable/invalid names file: compact anyway, but say so — a title
       # silently left on the old number is exactly the "names got murdered"
       # symptom.
@@ -684,23 +743,27 @@ compact_unlocked() {
   # as "no map", which only means titles do not follow their windows.
   track_read() {
     local size
-    [[ -n $TRACK_FILE && -f $TRACK_FILE && ! -L $TRACK_FILE ]] || { echo '{}'; return 0; }
+    [[ -n $TRACK_FILE && ! -L $STATE_DIR && -f $TRACK_FILE && ! -L $TRACK_FILE ]] || { echo '{}'; return 0; }
     size=$(stat -c %s -- "$TRACK_FILE" 2>/dev/null) || { echo '{}'; return 0; }
     (( size <= ${PLONK_NAMES_MAX_BYTES:-1048576} )) || { echo '{}'; return 0; }
-    jq -c 'if type == "object" then . else {} end' "$TRACK_FILE" 2>/dev/null || echo '{}'
+    jq -cs 'if length == 1 and (.[0] | type == "object") then .[0] else {} end' "$TRACK_FILE" 2>/dev/null || echo '{}'
   }
 
   owner_map() { # clients-json -> {"0xaddr": workspace-id}
-    jq -c 'map(select(.address != null and ((.workspace.id? // 0) > 0)))
+    jq -c 'map(select(.pinned != true and ((.workspace.id? // 0) > 0)
+                      and (.address | type == "string" and test("\\A0x[0-9a-fA-F]+\\z"))))
            | map({key: .address, value: .workspace.id}) | from_entries' <<<"$1" 2>/dev/null
   }
 
-  track_write() { # clients-json
-    local tmp doc
+  track_write() { # clients-json [already computed map]
+    local tmp doc=${2:-}
     state_dir_ok || return 0
-    [[ -n $TRACK_FILE && ! -L $TRACK_FILE ]] || return 0
-    doc=$(owner_map "$1") || return 0
+    [[ -n $TRACK_FILE && ! -L $TRACK_FILE && ( ! -e $TRACK_FILE || -f $TRACK_FILE ) ]] || return 0
+    [[ -n $doc ]] || doc=$(owner_map "$1") || return 0
     [[ -n $doc ]] || return 0
+    # Most watcher rounds do not move a window. Avoid an atomic replacement
+    # (and the resulting filesystem events) when the map is already current.
+    if [[ -f $TRACK_FILE ]] && cmp -s -- "$TRACK_FILE" - <<<"$doc"; then return 0; fi
     tmp=$(mktemp "${TRACK_FILE}.XXXXXX" 2>/dev/null) || return 0
     if printf '%s\n' "$doc" > "$tmp"; then mv -- "$tmp" "$TRACK_FILE" || rm -f -- "$tmp"
     else rm -f -- "$tmp"; fi
@@ -731,12 +794,8 @@ compact_unlocked() {
   # lost; it lets go. Only a title whose windows actually MOVED is dropped:
   # closing the last window still leaves the title alone.
   # Emits {"names": <doc>, "carries": [...], "drops": [{src, dst, name, held}]}.
-  carry_names() { # names-json
-    local prev cur
-    prev=$(track_read)
-    cur=$(owner_map "$clients") || return 1
-    [[ -n $cur ]] || return 1
-    jq -c --argjson prev "$prev" --argjson cur "$cur" --argjson ws "$workspaces" '
+  carry_names() { # names-json previous-owners current-owners
+    jq -c --argjson prev "$2" --argjson cur "$3" --argjson ws "$workspaces" '
       def autolist: (if (._auto | type) == "array" then ._auto else [] end);
       . as $names
       | ($names | autolist) as $auto
@@ -745,13 +804,13 @@ compact_unlocked() {
           | select(.value | type == "string" and test("\\S"))
           | . as $entry
           | (.key | tonumber) as $src
-          | select(([$ws[] | select(.id == $src) | .windows] | first // 0) == 0)
+          | select(all($ws[]; .id != $src or (.windows == 0 and (.name | test("^[0-9]+$")))))
           | [ $prev | to_entries[]
               | select((.value | tonumber? // -1) == $src)
               | $cur[.key] // empty
               | select(. != $src)
               | . as $d
-              | select([$ws[] | select(.id == $d and ((.name // "") | test("^[0-9]+$") | not))] | length == 0) ] as $landed
+              | select(any($ws[]; .id == $d and .windows > 0 and (.name | test("^[0-9]+$")))) ] as $landed
           | select(($landed | length) > 0)
           | ($landed | group_by(.) | max_by([length, -(.[0])]) | .[0]) as $dst
           | {src: $entry.key, dst: ($dst | tostring), name: $entry.value,
@@ -783,23 +842,33 @@ compact_unlocked() {
     if [[ $RENUMBER == change_id && -z ${taken[$dst]+x} ]]; then
       # hyprctl exits 0 even on failure ("warning: ... ID is taken" /
       # "no such workspace" go to stdout); only the literal "ok" is success.
-      out=$(hyprctl dispatch "hl.dsp.workspace.change_id({ workspace = \"$src\", id = $dst })" 2>/dev/null 9>&- || true)
-      if [[ $out == ok ]]; then
+      if out=$(hyprctl dispatch "hl.dsp.workspace.change_id({ workspace = \"$src\", id = $dst })" 2>/dev/null 9>&-) && [[ $out == ok ]]; then
         unset "taken[$src]"
         taken[$dst]=1
         clients=$(jq -c --argjson s "$src" --argjson d "$dst" 'map(if .workspace.id == $s then .workspace.id = $d else . end)' <<<"$clients" 2>/dev/null) || true
         remap_name "$src" "$dst"
         return 0
       fi
+      # A rejected change_id can mean the destination was grabbed after
+      # planning. Falling back blindly would merge two unrelated workspaces.
+      local live_ws
+      live_ws=$(read_workspaces 2>/dev/null) &&
+        jq -e --argjson s "$src" --argjson d "$dst" --argjson n "$wins" --arg mon "$mon" '
+          all(.[]; .id != $d) and
+          any(.[]; .id == $s and .windows == $n and .monitor == $mon and
+              .ispersistent != true and (.name | test("^[0-9]+$")))' <<<"$live_ws" >/dev/null ||
+        return 1
     fi
     # Nothing to move: the window-move strategy would dispatch a workspace move
     # for a workspace with no windows and create an empty one somewhere else.
     ((wins > 0)) || return 1
-    move_windows "$src" "$dst" || return 1
+    move_windows "$src" "$dst" "$wins" || return 1
     # Windows are already on dst now: always update taken, clients, and titles
     # even if pinning dst back to its original monitor fails (e.g. monitor unplugged).
     taken[$dst]=1
     unset "taken[$src]"   # src is empty now; a later pass may change_id onto it
+    # Carry the entire snapshot count through a grouped spare hop. Pinned
+    # clients may be included in wins, but are never moved or tracked.
     clients=$(jq -c --argjson s "$src" --argjson d "$dst" 'map(if .workspace.id == $s then .workspace.id = $d else . end)' <<<"$clients" 2>/dev/null) || true
     if [[ -n $mon ]]; then
       OWN_WSMOVES[$dst]=1
@@ -835,32 +904,30 @@ compact_unlocked() {
   # it is still empty and still focused, then jump to the next occupied
   # numeric workspace on the same monitor. Hyprland drops the empty one and
   # the resulting events start a fresh round that renumbers as usual.
-  # Returns 0 when we jumped.
+  # Return 0 to stop the round after a jump or a stale snapshot. In particular
+  # hold_open must not pin the old workspace after focus changed in the grace.
   fill_under_user() { # active
-    local a=$1 mon next delay_ms now_active now_ws now_windows is_pers
-    # Never jump off a persistent workspace (user-configured or held by
-    # keep_open=one): Hyprland will not destroy it on leave anyway.
-    is_pers=$(jq -r --argjson a "$a" '[.[] | select(.id == $a) | .ispersistent] | first // false' <<<"$workspaces")
-    [[ $is_pers != true ]] || return 1
-    mon=$(jq -r --argjson a "$a" '[.[] | select(.id == $a) | .monitor] | first // empty' <<<"$workspaces")
-    [[ -n $mon ]] || return 1
-    next=$(jq -r --argjson a "$a" --arg m "$mon" '
-      ([.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min)
-      // ([.[] | select(.id > 0 and .id < $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | max)
-      // empty' <<<"$workspaces")
-    [[ -n $next ]] || return 1
+    local a=$1 mon next delay_ms now_active now_ws
+    ((active_is_named == 0)) && [[ -z ${SKIP_IDS[$a]+x} ]] || return 1
+    # Check the source and destination together, both before and after the
+    # grace. A disappearing, renamed, moved or newly pinned source is stale.
+    # shellcheck disable=SC2016 # jq variables, shared across both snapshots
+    local candidates='
+      . as $ws
+      | .[] | select(.id == $a and .windows == 0 and .ispersistent != true
+                      and (.name | test("^[0-9]+$")) and .monitor != "")
+      | .monitor as $m
+      | [$ws[] | select(.id > 0 and .windows > 0 and .monitor == $m
+                          and (.name | test("^[0-9]+$"))) | .id] as $ids
+      | (($ids | map(select(. > $a)) | min) // ($ids | map(select(. < $a)) | max)) as $next
+      | select($next != null)'
+    mon=$(jq -er --argjson a "$a" "$candidates | \$m" <<<"$workspaces") || return 1
     delay_ms=$FILL_DELAY_MS
     if ((delay_ms > 0)); then sleep "$((delay_ms / 1000)).$(printf '%03d' $((delay_ms % 1000)))"; fi
-    now_active=$(hyprctl activeworkspace -j 2>/dev/null 9>&- | jq -r '.id' 2>/dev/null || true)
-    [[ $now_active == "$a" ]] || return 1
-    now_ws=$(hyprctl workspaces -j 2>/dev/null 9>&-) && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$now_ws" || return 1
-    now_windows=$(jq -r --argjson a "$a" '[.[] | select(.id == $a) | .windows] | first // 0' <<<"$now_ws")
-    [[ $now_windows == 0 ]] || return 1
-    next=$(jq -r --argjson a "$a" --arg m "$mon" '
-      ([.[] | select(.id > $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | min)
-      // ([.[] | select(.id > 0 and .id < $a and .windows > 0 and .monitor == $m and ((.name // "") | test("^[0-9]+$"))) | .id] | max)
-      // empty' <<<"$now_ws")
-    [[ -n $next ]] || return 1
+    now_ws=$(read_workspaces 2>/dev/null) || return 0
+    next=$(jq -er --argjson a "$a" --arg orig "$mon" \
+      "$candidates | select(\$m == \$orig) | \$next" <<<"$now_ws") || return 0
+    now_active=$(read_active_id 2>/dev/null) && [[ $now_active == "$a" ]] || return 0
     hypr_dispatch "hl.dsp.focus({ workspace = \"$next\" })" workspace "$next" || return 1
     echo "plonk: workspace $a emptied under you; moved to $next" >&2
     return 0
@@ -868,16 +935,15 @@ compact_unlocked() {
 
   # Prune freshly-created empty workspaces once they gain a window or vanish.
   if ((${#FRESH_EMPTY_WS[@]} > 0)); then
-    local fws_id fws_windows
-    for fws_id in "${!FRESH_EMPTY_WS[@]}"; do
-      fws_windows=$(jq -r --argjson a "$fws_id" '[.[] | select(.id == $a) | .windows] | first // -1' <<<"$workspaces")
-      if ((fws_windows != 0)); then
-        unset 'FRESH_EMPTY_WS[$fws_id]'
-      fi
-    done
+    local fws_id
+    local -A still_empty=()
+    while IFS= read -r fws_id; do
+      if [[ -n ${FRESH_EMPTY_WS[$fws_id]+x} ]]; then still_empty[$fws_id]=1; fi
+    done < <(jq -r '.[] | select(.id > 0 and .windows == 0) | .id' <<<"$workspaces")
+    FRESH_EMPTY_WS=()
+    for fws_id in "${!still_empty[@]}"; do FRESH_EMPTY_WS[$fws_id]=1; done
   fi
 
-  active_windows=$(jq -r --argjson a "$active" '[.[] | select(.id == $a) | .windows] | first // 0' <<<"$workspaces")
   skip_target=0
   if ((keep_empty_active && active > 0 && active_windows == 0)); then
     if [[ $EMPTY_ACTIVE == fill && -z ${FRESH_EMPTY_WS[$active]+x} ]] && fill_under_user "$active"; then
@@ -907,20 +973,20 @@ compact_unlocked() {
   }
   held_read() {
     local id=''
-    [[ -n $HELD_FILE && -f $HELD_FILE && ! -L $HELD_FILE ]] || { echo 0; return 0; }
+    [[ -n $HELD_FILE && ! -L $STATE_DIR && -f $HELD_FILE && ! -L $HELD_FILE ]] || { echo 0; return 0; }
     IFS= read -r -n 16 id <"$HELD_FILE" 2>/dev/null || true
-    [[ $id =~ ^[0-9]+$ ]] && echo "$id" || echo 0
+    [[ $id =~ ^[1-9][0-9]{0,14}$ ]] && echo "$id" || echo 0
   }
   held_write() { # id, 0 clears
     local tmp
-    state_dir_ok || return 0
-    [[ -n $HELD_FILE && ! -L $HELD_FILE ]] || return 0
+    state_dir_ok || return 1
+    [[ -n $HELD_FILE && ! -L $HELD_FILE && ( ! -e $HELD_FILE || -f $HELD_FILE ) ]] || return 1
     if (($1 == 0)); then
       rm -f -- "$HELD_FILE"
     else
-      tmp=$(mktemp "${HELD_FILE}.XXXXXX" 2>/dev/null) || return 0
+      tmp=$(mktemp "${HELD_FILE}.XXXXXX" 2>/dev/null) || return 1
       if printf '%s\n' "$1" >"$tmp" && mv -- "$tmp" "$HELD_FILE"; then :
-      else rm -f -- "$tmp"; fi
+      else rm -f -- "$tmp"; return 1; fi
     fi
   }
   hold_open() {
@@ -937,12 +1003,13 @@ compact_unlocked() {
       fi
       if ws_persist "$prev" false; then
         workspaces=$(jq -c --argjson p "$prev" 'map(if .id == $p then .ispersistent = false else . end)' <<<"$workspaces")
-        held_write 0
+        held_write 0 || return 1
         if ((quiet)); then echo "plonk: released workspace $prev" >&2
         else echo "released workspace $prev"; fi
       elif [[ $prev_exists != true ]]; then
-        held_write 0
+        held_write 0 || return 1
       else
+        move_failed=1
         echo "plonk: failed to release workspace $prev" >&2
       fi
       return 0
@@ -950,7 +1017,7 @@ compact_unlocked() {
     # You are standing on an empty, numeric workspace: it is a candidate. One
     # already persistent from your own config is left alone unless it is the
     # very pin we placed.
-    if ((active > 0 && active_windows == 0)); then
+    if ((active > 0 && active_windows == 0 && active_is_named == 0)) && [[ -z ${SKIP_IDS[$active]+x} ]]; then
       # jq's // treats FALSE as empty just like null, so `first // "none"` on a
       # workspace with ispersistent:false answers "none". Convert explicitly.
       cand_persistent=$(jq -r --argjson a "$active" \
@@ -979,6 +1046,9 @@ compact_unlocked() {
             workspaces=$(jq -c --argjson w "$want" 'map(if .id == $w then .ispersistent = true else . end)' <<<"$workspaces")
             if ((quiet)); then echo "plonk: holding workspace $want open" >&2
             else echo "holding workspace $want open"; fi
+          else
+            move_failed=1
+            echo "plonk: failed to restore hold on workspace $want" >&2
           fi
         fi
       fi
@@ -989,37 +1059,45 @@ compact_unlocked() {
       ((want != 0)) && echo "would hold workspace $want open"
       return 0
     fi
-    local prev_released=1
     if ((prev != 0)); then
       if ws_persist "$prev" false; then
         workspaces=$(jq -c --argjson p "$prev" 'map(if .id == $p then .ispersistent = false else . end)' <<<"$workspaces")
         if ((quiet)); then echo "plonk: released workspace $prev" >&2
         else echo "released workspace $prev"; fi
       elif [[ $prev_exists == true ]]; then
-        prev_released=0
+        move_failed=1
         echo "plonk: failed to release workspace $prev" >&2
+        # Never overwrite the only record of a pin that is still active.
+        return 0
       fi
+      held_write 0 || return 1
     fi
     if ((want != 0)); then
+      # Record ownership before creating the rule. Without a writable state
+      # file the watcher would have no way to identify and release its pin.
+      if ! held_write "$want"; then
+        move_failed=1
+        config_warn "cannot record held workspace; leaving it unpinned"
+        return 0
+      fi
       if ws_persist "$want" true; then
         workspaces=$(jq -c --argjson w "$want" 'map(if .id == $w then .ispersistent = true else . end)' <<<"$workspaces")
-        held_write "$want"
         if ((quiet)); then echo "plonk: holding workspace $want open" >&2
         else echo "holding workspace $want open"; fi
       else
+        move_failed=1
         echo "plonk: failed to hold workspace $want open" >&2
-        ((prev_released)) && held_write 0
+        held_write 0
       fi
-    elif ((prev_released)); then
-      held_write 0
     fi
   }
-  hold_open
+  hold_open || { echo "plonk: could not update held workspace state" >&2; return 1; }
 
   # Everything that rewrites the titles document happens here, in one place
   # and one atomic write: first titles follow their windows, then (opt-in)
   # the titles of workspaces that vanished go to the archive.
   local names_for_slots='' names_doc='' names_before='' carried carry_lines archived_names tmp_names
+  local owners_before='' owners_now=''
   if [[ -n $NAMES_FILE && ( -e $NAMES_FILE || -L $NAMES_FILE ) ]]; then
     if ! names_file_usable; then
       if [[ -z ${names_warned:-} ]]; then
@@ -1027,8 +1105,7 @@ compact_unlocked() {
         names_warned=1
       fi
     elif [[ -s $NAMES_FILE ]]; then
-      if jq -e 'type == "object"' "$NAMES_FILE" >/dev/null 2>&1; then
-        names_doc=$(cat -- "$NAMES_FILE")
+      if names_doc=$(jq -ces 'select(length == 1) | .[0] | select(type == "object")' "$NAMES_FILE" 2>/dev/null); then
         names_before=$names_doc
       elif [[ -z ${names_warned:-} ]]; then
         echo "plonk: cannot parse $NAMES_FILE; workspace titles NOT remapped" >&2
@@ -1039,7 +1116,10 @@ compact_unlocked() {
 
   # A title follows its windows: move the last window off a named workspace
   # and the title lands where the window did.
-  if [[ -n $names_doc ]] && carried=$(carry_names "$names_doc") && [[ -n $carried ]]; then
+  if [[ -n $names_doc && -n $TRACK_FILE ]] &&
+     owners_before=$(track_read) && owners_now=$(owner_map "$clients") &&
+     [[ $owners_before != '{}' && $owners_before != "$owners_now" ]] &&
+     carried=$(carry_names "$names_doc" "$owners_before" "$owners_now") && [[ -n $carried ]]; then
     carry_lines=$(jq -r '
       (.carries[]? | "carry\t\(.name | gsub("[\t\r\n]"; " "))\t\(.src)\t\(.dst)"),
       (.drops[]?   | "drop\t\(.name | gsub("[\t\r\n]"; " "))\t\(.src)\t\(.dst)")' <<<"$carried" 2>/dev/null || true)
@@ -1086,7 +1166,7 @@ compact_unlocked() {
   # atomic document, but release their numeric slots. Never archive a live
   # workspace (including an empty one displayed on another monitor).
   if [[ -n $names_doc && $EMPTY_NAMES == archive ]]; then
-    archived_names=$(jq --argjson ws "$workspaces" --argjson active "$active" '
+    archived_names=$(jq -c --argjson ws "$workspaces" --argjson active "$active" '
       if has("_plonk_archived_names") and (._plonk_archived_names | type) != "array"
         then error("invalid names archive") else . end
       | [to_entries[]
@@ -1105,7 +1185,7 @@ compact_unlocked() {
     names_doc=$archived_names
   fi
 
-  if [[ -n $names_doc ]] && ((dry == 0)) && [[ "$(jq -cS . <<<"$names_doc")" != "$(jq -cS . <<<"$names_before")" ]]; then
+  if [[ -n $names_doc && $names_doc != "$names_before" ]] && ((dry == 0)); then
     backup_names
     tmp_names=$(mktemp "${NAMES_FILE}.XXXXXX") || return 1
     if printf '%s\n' "$names_doc" > "$tmp_names" && mv -- "$tmp_names" "$NAMES_FILE"; then
@@ -1116,51 +1196,6 @@ compact_unlocked() {
     fi
   fi
   names_for_slots=$names_doc
-
-  # A custom title on a LIVE but empty workspace belongs to that slot until the
-  # user clears it. Reserve it rather than overwrite it with an incoming title.
-  # Occupied workspaces still carry their titles as they compact in order.
-  #
-  # A title whose workspace no longer EXISTS reserves nothing (2026-09-10). It
-  # used to, and a gap-closing tool that refuses to close gaps is a bad joke:
-  # Fred's bar read "2 4" with plonk reporting "Already Plonked!", because two
-  # titles typed on workspaces that had since been closed were holding numbers
-  # 1 and 3 hostage forever. Those titles are archived just above, so the number
-  # is released without the name being lost. If you want a number held for good,
-  # Hyprland has a real mechanism for it — mark the workspace `persistent` and
-  # plonk never renumbers it.
-  #
-  # An AUTOMATIC label reserves nothing either: it was written from a window
-  # title, and letting one hold a number would leave a permanent gap in the pack
-  # for every workspace that ever had a window in it.
-  if [[ -n $names_for_slots ]]; then
-    while IFS= read -r id; do
-      [[ $id =~ ^[0-9]+$ ]] && blocked[$id]=1
-    done < <(jq -r --argjson ws "$workspaces" '
-      if type == "object" then
-      (if (._auto | type) == "array" then ._auto else [] end) as $auto
-      | to_entries[]
-      | select(.key | test("^[1-9][0-9]*$"))
-      | select(.value | type == "string" and test("\\S"))
-      | .key as $key
-      | select(($auto | index($key)) == null)
-      | ($key | tonumber) as $id
-      | select([$ws[] | select(.id == $id)] | length > 0)
-      | select([$ws[] | select(.id == $id and .windows > 0)] | length == 0)
-      | $id else empty end' <<<"$names_for_slots" 2>/dev/null)
-  fi
-
-  # group_monitors=on: reorder the pack list (id-sorted "id<TAB>monitor<TAB>wins"
-  # lines) so each monitor's workspaces are contiguous, monitors left to right
-  # by their position in the layout (x, then y), ids ascending inside each.
-  # Off: the list passes through untouched.
-  order_pack() {
-    if [[ $GROUP_MONITORS != on ]]; then cat; return 0; fi
-    local rank
-    rank=$(jq -r '[ .[]? | select(.disabled != true) ] | sort_by([.x // 0, .y // 0, .name // ""]) | map(.name) | join(" ")' <<<"$monitors" 2>/dev/null || true)
-    awk -F'\t' -v order="$rank" 'BEGIN{n=split(order,o," "); for(i=1;i<=n;i++) r[o[i]]=i}
-      {k=($2 in r)?r[$2]:9999; printf "%d\t%d\t%s\n", k, $1, $0}' | sort -n -k1,1 -k2,2 | cut -f3-
-  }
 
   # Apply the renumbers a grouped pass planned. A move may only land on a free
   # number, so ones whose destination is still occupied wait for it to empty. A
@@ -1220,6 +1255,7 @@ compact_unlocked() {
         via=${plan_via[i]:-}
         orig=${via:-${plan_src[i]}}
         if ! renumber "${plan_src[i]}" "${plan_dst[i]}" "${plan_mon[i]}" "${plan_wins[i]}"; then
+          move_failed=1
           echo "plonk: failed to renumber workspace $orig -> ${plan_dst[i]} (${plan_mon[i]})" >&2
           if [[ -n $via ]]; then
             rescue_from_spare "${plan_src[i]}" "$via" "${plan_mon[i]}" "${plan_wins[i]}" "${plan_dst[i]}" || true
@@ -1271,6 +1307,7 @@ compact_unlocked() {
         if renumber "${plan_src[i]}" "$tmp" "${plan_mon[i]}" "${plan_wins[i]}"; then
           plan_src[i]=$tmp
         else
+          move_failed=1
           echo "plonk: failed to hop workspace ${plan_via[i]} to spare $tmp (${plan_mon[i]})" >&2
           plan_via[i]=
           plan_src[i]=; left=$((left - 1))   # cannot hop: give this one up, never spin
@@ -1283,12 +1320,14 @@ compact_unlocked() {
         # nothing in this plan will vacate. Put back any workspace still parked on
         # a spare number if its original slot is free, then stop cleanly.
         restore_spares
+        move_failed=1
         echo "plonk: grouped renumber stalled on a taken workspace id; stopping ($left remaining)" >&2
         break
       fi
     done
     if ((left > 0 && iter >= max_iters)); then
       restore_spares
+      move_failed=1
       echo "plonk: grouped renumber hit iteration limit ($max_iters); stopping ($left remaining)" >&2
     fi
   }
@@ -1302,60 +1341,24 @@ compact_unlocked() {
   local grouped=0 plan_n=0
   local -a plan_src=() plan_dst=() plan_mon=() plan_wins=() plan_via=()
   [[ $GROUP_MONITORS == on ]] && grouped=1
-  # Any workspace still marked persistent after hold_open() owns its number
-  # (either from user config or our active keep_open=one hold): block it in
-  # BOTH modes so nothing ever lands on it or dumps windows into it.
-  active_is_persistent=0
-  while IFS= read -r id; do
-    if [[ $id =~ ^[0-9]+$ ]]; then
-      blocked[$id]=1
-      ((id == active)) && active_is_persistent=1
-    fi
-  done < <(jq -r '.[] | select(.id > 0 and .ispersistent == true) | .id' <<<"$workspaces" 2>/dev/null)
-  # User-reserved workspace numbers (skip=9,10 / PLONK_SKIP): never packed or overwritten.
-  for id in "${!SKIP_IDS[@]}"; do
-    blocked[$id]=1
-    ((id == active)) && active_seen=1
-  done
-  # If you are standing on an empty workspace that exists in the snapshot, block
-  # its slot BEFORE the pack loop so order_pack (which visits monitors left to
-  # right, not by id) can never assign another monitor's workspace onto it, and
-  # mark active_seen so focus is never relocated off the workspace you opened.
-  if ((active > 0 && active_windows == 0)) && [[ -n ${taken[$active]+x} ]]; then
-    blocked[$active]=1
-    active_seen=1
+  # Resolve every reservation before the first move: a left-hand monitor
+  # may be processed before the monitor that owns a low-numbered slot.
+  local layout role wins id
+  if ! layout=$(workspace_rows "$workspaces" "$monitors" "$active" "$names_for_slots"); then
+    echo "plonk: could not plan workspace moves" >&2
+    return 1
   fi
-  if ((skip_target != 0)); then
-    blocked[$skip_target]=1
-  fi
-  if ((grouped)); then
-    # An empty workspace in the snapshot that no monitor is showing (e.g. a
-    # race between `workspaces` and `monitors` as it closes) is excluded from
-    # the pack while still in `taken`. Block it so the plan never targets a
-    # slot nobody will vacate.
-    while IFS= read -r id; do
-      [[ $id =~ ^[0-9]+$ ]] && blocked[$id]=1
-    done < <(jq -r --argjson mon "$monitors" '
-      [$mon[]? | .activeWorkspace.id? // empty | select(. > 0)] as $shown
-      | .[] | select(.id > 0 and .windows == 0 and ((.name // "") | test("^[0-9]+$")))
-      | .id as $id
-      | select(($shown | index($id)) == null)
-      | $id' <<<"$workspaces" 2>/dev/null)
-  fi
-  while IFS=$'\t' read -r ws mon wins; do
-    [[ $ws =~ ^[0-9]+$ ]] || continue
-    # Anything already in blocked (persistent, named, active empty, custom-titled
-    # empty, or under move mode another monitor's empty workspace) owns its slot
-    # and must never be renumbered or pushed off it.
-    if [[ -n ${blocked[$ws]+x} ]]; then
-      ((ws == active)) && active_seen=1
-      continue
-    fi
-    # An empty workspace has no windows to carry anywhere, so only change_id can
-    # renumber it. Under the move strategy leave it exactly where it is, without
-    # consuming the number it would have taken.
-    if ((wins == 0)) && [[ $RENUMBER != change_id ]]; then continue; fi
-    ((ws == active)) && active_seen=1
+  for id in "${!SKIP_IDS[@]}"; do blocked[$id]=1; done
+  if ((skip_target != 0)); then blocked[$skip_target]=1; fi
+  while IFS=$'\t' read -r ws role _; do
+    [[ $ws =~ ^[1-9][0-9]*$ ]] || continue
+    taken[$ws]=1
+    if [[ $role == named || $role == reserved ]]; then blocked[$ws]=1; fi
+  done <<<"$layout"
+  if [[ -n ${taken[$active]+x} || -n ${blocked[$active]+x} ]]; then active_seen=1; fi
+
+  while IFS=$'\t' read -r ws role wins mon; do
+    [[ $role == pack && $ws =~ ^[1-9][0-9]*$ && -z ${blocked[$ws]+x} ]] || continue
     while ((skip_target != 0 && target == skip_target)) || [[ -n ${blocked[$target]+x} ]]; do
       target=$((target + 1))
     done
@@ -1376,6 +1379,7 @@ compact_unlocked() {
         if ((ws == active)); then new_active=$target; fi
         moves=$((moves + 1))
       else
+        move_failed=1
         echo "plonk: failed to renumber workspace $ws -> $target ($mon)" >&2
         # ws did not vacate its slot: block it so a later workspace never lands
         # on it and merges windows into it.
@@ -1383,16 +1387,7 @@ compact_unlocked() {
       fi
     fi
     target=$((target + 1))
-  done < <(jq -r --argjson mon "$monitors" '
-      [$mon[]? | .activeWorkspace.id? // empty | select(. > 0)] as $shown
-      | .[] | select(.id > 0 and .ispersistent != true and ((.name // "") | test("^[0-9]+$")))
-      # Occupied non-persistent workspaces pack, and so does an EMPTY one a
-      # monitor is currently showing: it holds a number, it is drawn in every
-      # bar, and leaving it behind is exactly the gap plonk exists to close. A
-      # persistent workspace is configured to own its number — leave it.
-      | .id as $id
-      | select(.windows > 0 or ($shown | index($id)) != null)
-      | "\(.id)\t\(.monitor)\t\(.windows)"' <<<"$workspaces" | sort -n | order_pack)
+  done <<<"$layout"
 
   apply_plan
 
@@ -1402,7 +1397,7 @@ compact_unlocked() {
   while ((skip_target != 0 && target == skip_target)) || [[ -n ${blocked[$target]+x} ]]; do
     target=$((target + 1))
   done
-  if ((keep_empty_active == 0 && active_seen == 0 && active > target && active_windows == 0 && active_is_named == 0 && active_is_persistent == 0)); then
+  if ((keep_empty_active == 0 && active_seen == 0 && active > target && active_windows == 0 && active_is_named == 0)); then
     new_active=$target
     ((dry)) && echo "would move focus $active -> $target (empty workspace)"
   fi
@@ -1411,8 +1406,7 @@ compact_unlocked() {
     # change_id normally carries focus with the workspace. The explicit focus
     # is only needed for the window-move fallback, and must never pull a user
     # back after they switched during this compact.
-    current_active=$(hyprctl activeworkspace -j 2>/dev/null 9>&- | jq -r '.id' 2>/dev/null || true)
-    if [[ $current_active == "$active" ]]; then
+    if current_active=$(read_active_id 2>/dev/null) && [[ $current_active == "$active" ]]; then
       hypr_dispatch "hl.dsp.focus({ workspace = \"$new_active\" })" workspace "$new_active" || true
     fi
   fi
@@ -1421,9 +1415,9 @@ compact_unlocked() {
   # back to our updated in-memory snapshot if hyprctl fails.
   if ((dry == 0)); then
     if ((moves == 0)); then
-      track_write "$clients"
+      track_write "$clients" "$owners_now"
     else
-      if fresh_clients=$(hyprctl clients -j 2>/dev/null 9>&-) && jq -e 'type == "array"' >/dev/null 2>&1 <<<"$fresh_clients"; then
+      if fresh_clients=$(read_clients 2>/dev/null); then
         track_write "$fresh_clients"
       else
         track_write "$clients"
@@ -1432,6 +1426,9 @@ compact_unlocked() {
   fi
 
   # Silent unless --notify was given: plonk does its work without reporting.
+  # A recoverable dispatch failure is already reported on stderr. It does
+  # not mean the pack was complete, even if no successful moves were made.
+  ((move_failed == 0)) || return 0
   if ((moves == 0)); then
     ((quiet)) || echo "plonk: Already Plonked!"
     if ((dry == 0 && notify_en)); then notify "Already Plonked!"; fi
@@ -1472,7 +1469,20 @@ watch_connection() {
     export HYPRLAND_INSTANCE_SIGNATURE=$found_inst
     echo "plonk: using Hyprland instance $found_inst" >&2
   fi
-  local paused=0 line ev payload need extra extra_ev extra_payload rounds move_addr move_rest move_dst ws_id last_self_check read_rc
+  local paused=0 line partial='' need rounds move_addr move_rest move_dst ws_id last_self_check read_rc retry_delay
+
+  # A read timeout can split a socket event at any byte. Keep its prefix
+  # across the settle/idle boundary; only a complete line is an event.
+  read_event() {
+    local part='' rc=0
+    IFS= read -r -u "$event_fd" "$@" part || rc=$?
+    if ((rc != 0)); then
+      partial+=$part
+      return "$rc"
+    fi
+    line=$partial$part
+    partial=''
+  }
 
   own_trigger() {
     local event=$1 event_payload=$2
@@ -1530,29 +1540,30 @@ watch_connection() {
   }
 
   record_fresh_ws() { # ev payload
-    local ws_id
+    local ws_id=${2%%,*}
+    [[ $ws_id =~ ^[1-9][0-9]*$ ]] || return 0
     case "$1" in
-      createworkspace)
-        [[ $2 =~ ^[0-9]+$ ]] && FRESH_EMPTY_WS[$2]=1 || true
-        ;;
-      createworkspacev2)
-        ws_id=${2%%,*}
-        [[ $ws_id =~ ^[0-9]+$ ]] && FRESH_EMPTY_WS[$ws_id]=1 || true
-        ;;
-      destroyworkspace)
-        [[ $2 =~ ^[0-9]+$ ]] && unset 'FRESH_EMPTY_WS[$2]' || true
-        ;;
-      destroyworkspacev2)
-        ws_id=${2%%,*}
-        [[ $ws_id =~ ^[0-9]+$ ]] && unset 'FRESH_EMPTY_WS[$ws_id]' || true
+      createworkspace|createworkspacev2) FRESH_EMPTY_WS[$ws_id]=1 ;;
+      destroyworkspace|destroyworkspacev2) unset 'FRESH_EMPTY_WS[$ws_id]' ;;
+    esac
+  }
+
+  handle_event() {
+    local ev=${line%%>>*} payload=${line#*>>}
+    case "$ev" in
+      openlayer)  [[ $payload == hyprshell_switch ]] && paused=1 ;;
+      closelayer) [[ $payload == hyprshell_switch ]] && { paused=0; need=1; } ;;
+      *)
+        if is_compact_trigger "$ev" && ! own_trigger "$ev" "$payload"; then
+          record_fresh_ws "$ev" "$payload"
+          need=1
+        fi
         ;;
     esac
   }
 
-  # Settle for a bounded slice of WALL CLOCK (not "until the stream goes
-  # idle"): Hyprland streams windowtitle events continuously (terminal title
-  # spinners, browsers), so an idle-based read -t never returns and the
-  # watcher would sit here forever, never compacting.
+  # Bound settling by wall time even on a continuous windowtitle stream.
+  # Real triggers received while settling schedule a second round.
   drain() {
     local budget_us=$SETTLE_US now left
     local deadline=$(( ${EPOCHREALTIME//[.,]/} + budget_us ))
@@ -1561,21 +1572,8 @@ watch_connection() {
       left=$((deadline - now))
       ((left > 0)) || break
       printf -v left '%d.%06d' $((left / 1000000)) $((left % 1000000))
-      IFS= read -r -t "$left" -u "$event_fd" extra || break
-      extra_ev=${extra%%>>*}
-      extra_payload=${extra#*>>}
-      case "$extra_ev" in
-        openlayer)  [[ $extra_payload == hyprshell_switch ]] && paused=1 ;;
-        closelayer) [[ $extra_payload == hyprshell_switch ]] && { paused=0; need=1; } ;;
-        # A hole that opens while we are settling must not be swallowed:
-        # flag it so the loop below compacts again once this slice is over.
-        *)
-          if is_compact_trigger "$extra_ev" && ! own_trigger "$extra_ev" "$extra_payload"; then
-            record_fresh_ws "$extra_ev" "$extra_payload"
-            need=1
-          fi
-          ;;
-      esac
+      read_event -t "$left" || break
+      handle_event
     done
   }
 
@@ -1619,10 +1617,12 @@ watch_connection() {
 
   while :; do
     read_rc=0
-    if ((need && paused == 0)); then
-      # Deferred compact (e.g. lock contention hit the 5-round cap): wait briefly
-      # for more events or retry on timeout without starving until an unrelated event.
-      IFS= read -r -t 0.5 -u "$event_fd" line || read_rc=$?
+    if ((need)); then
+      # Retry deferred work even on a silent socket. A missed closelayer
+      # must not strand a pending compact behind the switcher forever.
+      retry_delay=0.5
+      ((paused)) && retry_delay=1
+      read_event -t "$retry_delay" || read_rc=$?
       if ((read_rc > 128)); then
         last_self_check=$SECONDS
         run_pending_compacts
@@ -1630,30 +1630,14 @@ watch_connection() {
       fi
       ((read_rc == 0)) || break
     else
-      IFS= read -r -u "$event_fd" line || break
+      read_event || break
     fi
-    ev=${line%%>>*}
-    payload=${line#*>>}
-    case "$ev" in
-      openlayer)  [[ $payload == hyprshell_switch ]] && paused=1 ;;
-      closelayer)
-        if [[ $payload == hyprshell_switch ]]; then
-          paused=0
-          need=1
-        fi
-        ;;
-      *)
-        if is_compact_trigger "$ev" && ! own_trigger "$ev" "$payload"; then
-          record_fresh_ws "$ev" "$payload"
-          need=1
-        fi
-        ;;
-    esac
+    handle_event
     # A pause set by openlayer can stick forever (daemon started while the
-    # overlay was up, closelayer missed). Check on real triggers and at most
-    # once per second on noisy idle streams (windowtitle spinners) so we never
-    # fork stat() on every event.
-    if ((need || SECONDS != last_self_check)); then
+    # overlay was up, closelayer missed). Keep pending work while paused,
+    # but do not fork stat, hyprctl and jq for every windowtitle event.
+    # A real closelayer clears paused above and runs immediately.
+    if (((need && !paused) || SECONDS != last_self_check)); then
       last_self_check=$SECONDS
       run_pending_compacts
     fi
@@ -1755,43 +1739,47 @@ watch() {
 }
 
 show_status() {
-  local active workspaces watching=false held='' id max_occ=0 first_gap=''
+  local active workspaces monitors names='' watching=false held='' id max_occ=0 first_gap='' layout role wins
   local -a occupied=() skip_list=()
-  local -A occ_set=() skip_or_blocked=()
+  local -A skip_or_blocked=()
   read_config
   if state_dir_ok && command -v flock >/dev/null && [[ -d "$STATE_DIR/watch.lock" && ! -L "$STATE_DIR/watch.lock" ]]; then
     if ! (exec 8<"$STATE_DIR/watch.lock" && flock -n 8) 2>/dev/null; then
       watching=true
     fi
   fi
-  if [[ -n $HELD_FILE && -f $HELD_FILE && ! -L $HELD_FILE ]]; then
+  if [[ -n $HELD_FILE && ! -L $STATE_DIR && -f $HELD_FILE && ! -L $HELD_FILE ]]; then
     IFS= read -r -n 16 held <"$HELD_FILE" || true
-    [[ $held =~ ^[1-9][0-9]*$ ]] || held=''
+    [[ $held =~ ^[1-9][0-9]{0,14}$ ]] || held=''
   fi
-  active=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.id' 2>/dev/null || true)
-  [[ $active =~ ^-?[0-9]+$ ]] || { echo "plonk: could not read active workspace" >&2; return 1; }
-  if ! workspaces=$(hyprctl workspaces -j 2>/dev/null) || ! jq -e 'type == "array"' >/dev/null 2>&1 <<<"$workspaces"; then
+  if ! active=$(read_active_id 2>/dev/null) || [[ ! $active =~ ^-?[0-9]+$ ]]; then
+    echo "plonk: could not read active workspace" >&2
+    return 1
+  fi
+  if ! workspaces=$(read_workspaces 2>/dev/null); then
     echo "plonk: could not read workspaces" >&2
     return 1
   fi
-  while IFS= read -r id; do
-    [[ $id =~ ^[0-9]+$ ]] || continue
-    occupied+=("$id")
-    occ_set[$id]=1
-    ((id > max_occ)) && max_occ=$id
-  done < <(jq -r '[.[] | select(.id > 0 and .windows > 0 and ((.name // "") | test("^[0-9]+$"))) | .id] | sort[]' <<<"$workspaces")
-  while IFS= read -r id; do
-    [[ $id =~ ^[0-9]+$ ]] && skip_or_blocked[$id]=1
-  done < <(jq -r '.[] | select(.id > 0 and (.ispersistent == true or ((.name // "") | test("^[0-9]+$") | not))) | .id' <<<"$workspaces")
+  monitors=$(read_monitors 2>/dev/null) || monitors='[]'
+  if names_file_usable; then
+    names=$(jq -ces 'select(length == 1) | .[0] | select(type == "object")' "$NAMES_FILE" 2>/dev/null) || names=''
+  fi
+  layout=$(workspace_rows "$workspaces" "$monitors" "$active" "$names") || return 1
   for id in "${!SKIP_IDS[@]}"; do
     skip_or_blocked[$id]=1
     skip_list+=("$id")
   done
+  while IFS=$'\t' read -r id role wins _; do
+    [[ $id =~ ^[1-9][0-9]*$ ]] || continue
+    if [[ $role != named && $wins != 0 ]]; then occupied+=("$id"); fi
+    if [[ $role != vacant ]]; then skip_or_blocked[$id]=1; fi
+    if [[ $role == pack && -z ${SKIP_IDS[$id]+x} ]]; then max_occ=$id; fi
+  done <<<"$layout"
   if ((${#skip_list[@]} > 1)); then
     mapfile -t skip_list < <(printf '%s\n' "${skip_list[@]}" | sort -n)
   fi
   for ((id = 1; id < max_occ; id++)); do
-    if [[ -z ${occ_set[$id]+x} && -z ${skip_or_blocked[$id]+x} ]]; then
+    if [[ -z ${skip_or_blocked[$id]+x} ]]; then
       first_gap=$id
       break
     fi

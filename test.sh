@@ -76,9 +76,9 @@ out=$(run_plonk --help) || fail "--help should exit 0"
 [[ ! -s $log ]] || fail "--help does not dispatch"
 out=$(env -u HOME -u XDG_CONFIG_HOME PATH="$stub:$PATH" "$PLONK" --help) || fail "--help should work without HOME"
 [[ $out == "Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version" ]] || fail "--help without HOME prints usage"
-run_plonk --bogus >/dev/null 2>&1 && fail "unknown flag should exit non-zero" || true
+if run_plonk --bogus >/dev/null 2>&1; then fail "unknown flag should exit non-zero"; fi
 [[ ! -s $log ]] || fail "unknown flag does not dispatch"
-run_plonk -n extra >/dev/null 2>&1 && fail "extra args should exit non-zero" || true
+if run_plonk -n extra >/dev/null 2>&1; then fail "extra args should exit non-zero"; fi
 pass "rejects unknown args and --help works without a home directory"
 
 # --- already compact -------------------------------------------------------
@@ -418,7 +418,7 @@ NOTIFY_LOG="$nlog" run_plonk --notify >/dev/null
 [[ $(grep -c '^notify' "$nlog") == 1 ]] || fail "three --notify runs within 2s must notify once, got: $(cat "$nlog")"
 grep -F 'Plonked 3 workspaces' "$nlog" >/dev/null || fail "--notify uses plonk as a verb, got: $(cat "$nlog")"
 pass "--notify notifications coalesce to one per 2s"
-rm -f "$stub/omarchy-notification-send"
+# Keep the stub on PATH for the failed-dispatch notification checks below.
 
 # --- hardening from marketplace review #2941 ---------------------------------
 # The lock must never open a predictable path for writing: a symlink planted
@@ -477,7 +477,7 @@ printf 'change_id\n' >"$XDG_CONFIG_HOME/plonk/renumber"
 env -u PLONK_RENUMBER PATH="$stub:$PATH" "$PLONK" >/dev/null || fail "config-file run must succeed"
 grep -F 'change_id({ workspace = "3", id = 1 })' "$log" >/dev/null || fail "renumber file must enable change_id, log=$(cat "$log")"
 grep -F 'window.move' "$log" >/dev/null && fail "change_id mode must not move windows, log=$(cat "$log")"
-pass "~/.config/plonk/renumber opts into change_id"
+pass "legacy renumber file opts into change_id"
 
 rm -f "$XDG_CONFIG_HOME/plonk/renumber"; printf 'change_id\n' >"$tmpdir/renumber-target"
 ln -s "$tmpdir/renumber-target" "$XDG_CONFIG_HOME/plonk/renumber"
@@ -577,6 +577,7 @@ pass "falls back to window.move when the target ID is already taken"
 write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
   '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
   '[{"address":"0xa","workspace":{"id":1}},{"address":"0xb","workspace":{"id":3}}]'
+# shellcheck disable=SC2016 # $2 and $* belong to the stub.
 sed -i 's|dispatch) printf|dispatch) case "$2" in *change_id*) printf "%s\\n" "$*" >>"'"$log"'"; echo "warning: =[C]:-1: hl.workspace.change_id: no such workspace"; exit 0;; esac; printf|' "$stub/hyprctl"
 printf '%s\n' '{"3":"Riding"}' >"$tmpdir/liar-names.json"
 WORKSPACE_NAMES_FILE="$tmpdir/liar-names.json" run_plonk >/dev/null
@@ -588,7 +589,7 @@ pass "change_id failure with exit 0 is detected; fallback moves windows and titl
 
 # --- invalid active workspace JSON ----------------------------------------
 write_stub '{"id":null}' '[]' '[]' '[]'
-run_plonk >/dev/null 2>&1 && fail "null active id should fail" || true
+if run_plonk >/dev/null 2>&1; then fail "null active id should fail"; fi
 pass "rejects a null active workspace id"
 
 # --- --watch: event filtering, empty-active guard, quiet -------------------
@@ -605,8 +606,7 @@ start_event_socket() {
   rm -f "$sockpath"
   printf '%s' "$data" >"$tmpdir/events.bin"
   socat UNIX-LISTEN:"$sockpath",unlink-early SYSTEM:"cat '$tmpdir/events.bin'; sleep 0.7" &
-  local i
-  for i in $(seq 1 40); do
+  for _ in $(seq 1 40); do
     [[ -S $sockpath ]] && return 0
     sleep 0.05
   done
@@ -728,7 +728,7 @@ grep -Fx 'dispatch hl.dsp.focus({ workspace = "3" })' "$log" >/dev/null ||
   fail "config file empty_active=fill must be honored, log=$(cat "$log")"
 grep -F "unknown option 'bogus'" <<<"$err" >/dev/null || fail "unknown config keys must be reported, got: $err"
 rm -f "$XDG_CONFIG_HOME/plonk/config"
-pass "~/.config/plonk/config drives empty_active and reports unknown keys"
+pass "config drives empty_active and reports unknown keys"
 
 # A steady stream of windowtitle events (terminal spinners, browsers) must
 # not starve the watcher: the settle window is wall-clock bounded, so the
@@ -1979,6 +1979,7 @@ if command -v socat >/dev/null; then
   write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
     '[{"id":1,"name":"1","monitor":"eDP-1","windows":1}]' \
     '[{"address":"0xa","workspace":{"id":1}}]'
+  # shellcheck disable=SC2016 # Count invocations inside the stub.
   sed -i 's#activeworkspace) #activeworkspace) n=$(cat "'"$monv2_calls"'"); echo $((n + 1)) >"'"$monv2_calls"'"; #' "$stub/hyprctl"
   cat >"$tmpdir/monv2.sh" <<'EOF'
 #!/bin/sh
@@ -2005,8 +2006,9 @@ QML="$ROOT/Service.qml"
 MANIFEST="$ROOT/manifest.json"
 [[ $(jq -r '.entryPoints.service' "$MANIFEST") == "Service.qml" ]] ||
   fail "manifest.json entryPoints.service must be Service.qml"
-grep -Fq 'ownPlonkPath' "$QML" && grep -Fq 'restartHalted' "$QML" && grep -Fq 'target: "plonk"' "$QML" ||
-  fail "Service.qml missing required __sourceDir fallback, restart burst guard, or IpcHandler target"
+for marker in 'ownPlonkPath' 'restartHalted' 'target: "plonk"'; do
+  grep -Fq "$marker" "$QML" || fail "Service.qml missing $marker"
+done
 pass "Service.qml and manifest.json contract checks"
 
 # FEAT-2: skip= reserves workspace numbers in both config and env (never packed or overwritten).
@@ -2165,5 +2167,168 @@ EOF
   [[ -n $focus_line && $focus_line -gt $unpin_line ]] || fail "empty_active=fill must jump to 3 ONLY after workspace 4 was used and emptied (not on createworkspace), log=$(cat "$log")"
   pass "createworkspace stays on new clean workspace (pinned by keep_open=one) and only fills after real emptying"
 fi
+
+# --- Snapshot, ownership and watcher regressions ----------------------------
+edge_state="$tmpdir/edge-state"
+edge_names="$tmpdir/edge-names.json"
+edge_ws='[{"id":3,"name":"3","monitor":"A","windows":1}]'
+edge_clients='[{"address":"0xaa","workspace":{"id":3}}]'
+write_stub '{"id":2}' '[{"name":"eDP-1"}]' "$HOLE_SITTING" "$HOLE_CLIENTS"
+json=$(PLONK_STATE_DIR="$edge_state" run_plonk --status --json)
+jq -e '.first_gap == null and .occupied == [1,3,4]' <<<"$json" >/dev/null ||
+  fail "status should not offer the empty active workspace as a gap: $json"
+PLONK_STATE_DIR="$edge_state" run_plonk --dry-run >/dev/null
+[[ ! -e $edge_state ]] || fail "status and dry-run must not create state"
+printf '%s\n' '{"2":"Hold this"}' >"$edge_names"
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_SITTING" "$HOLE_CLIENTS"
+json=$(WORKSPACE_NAMES_FILE="$edge_names" run_plonk --status --json)
+jq -e '.first_gap == null' <<<"$json" >/dev/null || fail "status ignores a live titled slot"
+json=$(run_plonk --status --json)
+jq -e '.first_gap == 2' <<<"$json" >/dev/null || fail "an untitled vacant slot is a gap"
+pass "status respects protected slots and read-only commands create no state"
+
+printf 'skip=2\n' >"$XDG_CONFIG_HOME/plonk/config"
+json=$(PLONK_SKIP='' PLONK_SETTLE_US=000800 PLONK_FILL_DELAY_MS=0080 PLONK_LOCK_WAIT=00.25 \
+  PLONK_RECONNECT_DELAY=00.5 run_plonk --status --json 2>"$tmpdir/padded.err")
+[[ ! -s $tmpdir/padded.err ]] || fail "zero-padded settings are decimal: $(cat "$tmpdir/padded.err")"
+jq -e '.config | .skip == [] and .settle_us == 800 and .fill_delay_ms == 80 and
+       .lock_wait == 0.25 and .reconnect_delay == 0.5' <<<"$json" >/dev/null || fail "decimal timing: $json"
+json=$(PLONK_FILL_DELAY_MS=18446744073709551616 PLONK_RECONNECT_DELAY=0 run_plonk --status --json 2>"$tmpdir/delay.err")
+jq -e '.config | .fill_delay_ms == 5000 and .reconnect_delay == null' <<<"$json" >/dev/null ||
+  fail "overflowing grace or zero reconnect delay: $json"
+grep -Fq 'invalid reconnect_delay' "$tmpdir/delay.err" || fail "zero retry delay must warn"
+: >"$XDG_CONFIG_HOME/plonk/config"
+pass "decimal timings, large grace, reconnect backoff and empty skip override"
+
+for bad_ws in "$(jq -c '. + .' <<<"$edge_ws")" "$(jq -c '.[0].windows = null' <<<"$edge_ws")" \
+              "$(jq -c '.[0].id = 3.5' <<<"$edge_ws")" "$edge_ws $edge_ws"; do
+  write_stub '{"id":3}' '[{"name":"A"}]' "$bad_ws" "$edge_clients"
+  if run_plonk >"$tmpdir/out" 2>"$tmpdir/err"; then fail "bad workspace rows accepted: $bad_ws"; fi
+  grep -Fq 'could not read workspaces' "$tmpdir/err" || fail "bad rows must warn"
+  [[ ! -s $log ]] || fail "bad snapshots must never dispatch"
+done
+pass "duplicate, incomplete, fractional or concatenated snapshots fail before any changes"
+
+# Moving only one of two windows would free the slot on paper, exposing the
+# other window to a merge. Failure must not generate an all-clear notification.
+two_ws=$(jq -c '.[0].windows = 2' <<<"$edge_ws")
+for bad_cl in "$edge_clients" "$(jq -c '. + [.[0] | .address = null]' <<<"$edge_clients")" \
+              "$(jq -c '. + .' <<<"$edge_clients")"; do
+  write_stub '{"id":3}' '[{"name":"A"}]' "$two_ws" "$bad_cl"
+  : >"$nlog"
+  out=$(PLONK_RENUMBER=move PLONK_STATE_DIR="$edge_state" NOTIFY_LOG="$nlog" \
+    run_plonk --notify 2>"$tmpdir/incomplete.err")
+  grep -Fq 'failed to renumber' "$tmpdir/incomplete.err" || fail "incomplete moves must warn"
+  [[ ! -s $log && ! -s $nlog && -z $out ]] || fail "partial move or false success: $out $(cat "$log")"
+done
+pass "incomplete window moves cannot split workspaces or report success"
+
+# The target can become occupied between the snapshot and change_id.
+write_stub '{"id":3}' '[{"name":"A"}]' "$edge_ws" "$edge_clients"
+printf '%s\n' '{"3":"Work"}' >"$edge_names"
+printf '%s\n' '[{"id":1,"name":"1","monitor":"B","windows":1},{"id":3,"name":"3","monitor":"A","windows":1}]' >"$tmpdir/raced.json"
+sed -i "/^case /i if [[ \$1 == dispatch && \$2 == *change_id* ]]; then echo refused >>'$log'; echo taken; exit 0; fi
+/^case /i if [[ \$1 == workspaces && -s '$log' ]]; then cat '$tmpdir/raced.json'; exit 0; fi" "$stub/hyprctl"
+out=$(WORKSPACE_NAMES_FILE="$edge_names" run_plonk 2>"$tmpdir/raced.err")
+[[ $(cat "$log") == refused && -z $out ]] || fail "fallback merged into a newly occupied slot: $(cat "$log")"
+[[ $(cat "$edge_names") == '{"3":"Work"}' ]] || fail "failed fallback remapped a title"
+pass "change_id refusal rechecks the destination before falling back"
+
+# Pinned windows follow focus and must not carry a name or pollute the owner map.
+mkdir -p "$edge_state"
+printf '%s\n' '{"0xaa":3}' >"$edge_state/window-owners.json"
+write_stub '{"id":1}' '[{"name":"A"}]' '[{"id":1,"name":"1","monitor":"A","windows":2}]' \
+  '[{"address":"0xaa","workspace":{"id":1},"pinned":true},{"address":"0xbb","workspace":{"id":1}}]'
+PLONK_STATE_DIR="$edge_state" WORKSPACE_NAMES_FILE="$edge_names" run_plonk >/dev/null
+[[ $(cat "$edge_names") == '{"3":"Work"}' ]] || fail "a pinned window stole a title"
+[[ $(cat "$edge_state/window-owners.json") == '{"0xbb":1}' ]] || fail "unstable pinned ownership"
+ln "$edge_state/window-owners.json" "$tmpdir/map-before"
+PLONK_STATE_DIR="$edge_state" WORKSPACE_NAMES_FILE="$edge_names" run_plonk >/dev/null
+[[ $tmpdir/map-before -ef $edge_state/window-owners.json ]] || fail "unchanged map was replaced"
+pass "pinned windows cannot carry names and unchanged owner maps are not rewritten"
+
+# The compositor's window count may include a pin even though we never move
+# it. The second leg of a swap must still get the regular window off 101.
+write_stub '{"id":4}' "$GM_MON" "$(jq -c '.[3].windows = 2' <<<"$GM_WS")" \
+  "$(jq -c '. + [{address:"0xee", workspace:{id:4}, pinned:true}]' <<<"$GM_CL")"
+PLONK_GROUP_MONITORS=on PLONK_RENUMBER=move run_plonk >/dev/null
+grep -Fq 'address:0xd", workspace = "3"' "$log" || fail "grouped move stranded a window on 101"
+if grep -Fq 'address:0xee' "$log"; then fail "grouped move dispatched a pinned window"; fi
+pass "a counted pin does not strand regular windows on a spare"
+
+hold_pair='[{"id":5,"name":"5","monitor":"A","windows":0,"ispersistent":false},{"id":9,"name":"9","monitor":"A","windows":0,"ispersistent":true}]'
+printf '9\n' >"$edge_state/held-workspace"
+write_stub '{"id":5}' '[{"name":"A"}]' "$hold_pair" '[]'
+# shellcheck disable=SC2016 # Exercise both persistence dispatchers in the stub.
+sed -i '/^case /i if [[ $* == *"persistent = false"* || $1 == keyword ]]; then echo refused; exit 1; fi' "$stub/hyprctl"
+out=$(PLONK_KEEP_OPEN=one PLONK_STATE_DIR="$edge_state" run_plonk 2>"$tmpdir/release.err")
+grep -Fq 'failed to release workspace 9' "$tmpdir/release.err" || fail "old pin refusal missing"
+[[ -z $out && ! -s $log && $(cat "$edge_state/held-workspace") == 9 ]] || fail "lost track of the old pin or reported success"
+ln -s "$edge_state" "$tmpdir/linked-state"
+write_stub '{"id":5}' '[{"name":"A"}]' "$hold_pair" '[]'
+PLONK_KEEP_OPEN=one PLONK_STATE_DIR="$tmpdir/linked-state" run_plonk >/dev/null 2>"$tmpdir/no-hold.err"
+[[ ! -s $log ]] || fail "must not read or create pins through an unusable state directory"
+grep -Fq 'cannot record held workspace' "$tmpdir/no-hold.err" || fail "unrecordable pin must warn"
+pass "one hold survives failed releases and cannot leak without safe storage"
+
+# Exercise the real event reader. The process must stay alive until timeout,
+# and an owner map proves the initial compact actually ran.
+for active_name in mail 9; do
+  edge_watch="$tmpdir/watch-$active_name"
+  active_ws=$(jq -c --arg name "$active_name" '. + [{id:9,name:$name,monitor:"eDP-1",windows:0,ispersistent:false}]' <<<"$COMPACT_WS")
+  write_stub '{"id":9}' '[{"name":"eDP-1"}]' "$active_ws" '[{"address":"0xaa","workspace":{"id":1}},{"address":"0xbb","workspace":{"id":2}}]'
+  skip=''
+  if [[ $active_name == 9 ]]; then skip=9; fi
+  start_event_socket "$SOCK" ''
+  rc=0
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$edge_watch" \
+    PLONK_EMPTY_ACTIVE=fill PLONK_KEEP_OPEN=one PLONK_SKIP="$skip" PLONK_FILL_DELAY_MS=0 \
+    PATH="$stub:$PATH" timeout 1 "$PLONK" --watch >/dev/null 2>"$tmpdir/fill.err" || rc=$?
+  [[ $rc == 124 && -s $edge_watch/window-owners.json && ! -s $log ]] ||
+    fail "named/skipped empty workspace lost focus: $(cat "$log" "$tmpdir/fill.err")"
+done
+pass "fill and keep_open leave named and skipped workspaces alone"
+
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+sed -i "s|layers) |layers) echo checked >>'$tmpdir/layer.calls'; |" "$stub/hyprctl"
+start_event_socket "$SOCK" "$(printf 'windowtitle>>%s\n' {1..80})"$'\n'
+rc=0
+STUB_LAYERS='{"A":{"levels":{"1":[{"namespace":"hyprshell_switch"}]}}}' \
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PATH="$stub:$PATH" \
+  timeout 1 "$PLONK" --watch >/dev/null 2>"$tmpdir/overlay.err" || rc=$?
+checks=$(wc -l <"$tmpdir/layer.calls")
+[[ $rc == 124 && $checks -ge 1 && $checks -le 2 && ! -s $log ]] ||
+  fail "paused overlay queried $checks times in a single burst"
+pass "a paused watcher bounds layer probes under windowtitle traffic"
+
+# No closelayer and no other traffic. Recheck the layer once the pending
+# work has waited a second, then finish the compact on that same connection.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+sed -i "s|layers) |layers) if [[ -f '$tmpdir/seen' ]]; then echo '{}'; exit 0; fi; touch '$tmpdir/seen'; |" "$stub/hyprctl"
+socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"sleep 1.6" &
+for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+rc=0
+STUB_LAYERS='{"A":{"levels":{"1":[{"namespace":"hyprshell_switch"}]}}}' \
+  XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PATH="$stub:$PATH" \
+  timeout 1.9 "$PLONK" --watch >/dev/null 2>"$tmpdir/resume.err" || rc=$?
+[[ $rc == 124 && -e $tmpdir/seen ]] || fail "watch did not check initial overlay"
+grep -Fq 'change_id({ workspace = "3", id = 2 })' "$log" || fail "missed closelayer stranded the pending compact"
+pass "watch resumes pending work after a missed close on a quiet socket"
+
+# A socket write can straddle the settle deadline. Losing the first part
+# ("movework") leaves an unrecognized "spacev2" and the gap stays forever.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$COMPACT_WS" "$HOLE_CLIENTS"
+printf '%s\n' "$COMPACT_WS" >"$tmpdir/ws.json"
+printf '%s\n' "$HOLE_GONE" >"$tmpdir/ws-hole.json"
+sed -i "s|workspaces) printf .*|workspaces) cat '$tmpdir/ws.json' ;;|" "$stub/hyprctl"
+printf '%s\n' 'spacev2>>3,3,eDP-1' >"$tmpdir/fragment"
+socat UNIX-LISTEN:"$SOCK",unlink-early SYSTEM:"printf movework; sleep 0.55; cp '$tmpdir/ws-hole.json' '$tmpdir/ws.json'; cat '$tmpdir/fragment'; sleep 0.6" &
+for _ in $(seq 1 40); do [[ -S $SOCK ]] && break; sleep 0.05; done
+rc=0
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_SETTLE_US=200000 \
+  PATH="$stub:$PATH" timeout 1.4 "$PLONK" --watch >/dev/null 2>"$tmpdir/split.err" || rc=$?
+[[ $rc == 124 ]] || fail "watch exited on a split event: $(cat "$tmpdir/split.err")"
+grep -Fq 'change_id({ workspace = "3", id = 2 })' "$log" || fail "lost event across settle deadline"
+pass "watch reassembles socket events split across a read timeout"
 
 echo "all tests passed"

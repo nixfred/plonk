@@ -47,7 +47,12 @@ Item {
       : ["setpriv", "--pdeathsig", "TERM", root.plonkPath, "--watch"]
     stderr: SplitParser {
       onRead: function(line) {
-        if (line !== "")
+        // Watch mode sends both progress and errors to stderr. Keep normal
+        // work out of the shell's warning stream without hiding failures.
+        if (line === "") return
+        if (/^plonk: (plonked workspace |holding workspace |released workspace |rescued |carried title |dropped title |workspace \d+ emptied under you;|using Hyprland instance |already watching$)/.test(line))
+          console.debug(line)
+        else
           console.warn(line)
       }
     }
@@ -58,13 +63,14 @@ Item {
       if (exitCode === 0) return
       var now = Date.now()
       var recent = []
-      for (var i = 0; i < root.restartTimestamps.length; i++) {
+      for (let i = 0; i < root.restartTimestamps.length; i++) {
         if (now - root.restartTimestamps[i] < 120000)
           recent.push(root.restartTimestamps[i])
       }
       recent.push(now)
       root.restartTimestamps = recent
-      if (recent.length > 3) {
+      // The initial launch counts toward the three attempts too.
+      if (recent.length >= 3) {
         root.restartHalted = true
         console.error("plonk: watcher failed too many times in 120s; stopping restarts (last exit " + exitCode + ")")
         return
