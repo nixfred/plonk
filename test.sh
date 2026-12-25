@@ -2421,4 +2421,77 @@ fi
 grep -Fq 'could not read workspaces' "$tmpdir/err" || fail "missing error for numeric workspace without id"
 pass "Hyprland 0.57 id-less special/named workspaces compact cleanly without breaking snapshot guards"
 
+# 1.5.5 regressions:
+# (1) fill_under_user releases the state-dir lock during fill_delay_ms so
+# concurrent workspace-name saves are not blocked during the grace window.
+fill_lock_state="$tmpdir/fill-lock-state"
+mkdir -p "$fill_lock_state"
+write_stub '{"id":2}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":0,"ispersistent":false}]' \
+  '[{"address":"0xaa","workspace":{"id":1}}]'
+start_event_socket "$SOCK" $'closewindow>>0xbb\n'
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$fill_lock_state" \
+  PLONK_EMPTY_ACTIVE=fill PLONK_FILL_DELAY_MS=600 PATH="$stub:$PATH" \
+  timeout 1.5 "$PLONK" --watch >/dev/null 2>"$tmpdir/fill-lock.err" &
+wpid=$!
+sleep 0.25
+(exec 9<"$fill_lock_state" && flock -n 9) || fail "fill_under_user held state-dir flock during fill_delay_ms sleep"
+wait "$wpid" || [[ $? == 124 ]] || true
+grep -Fq 'hl.dsp.focus({ workspace = "1" })' "$log" || fail "fill_under_user did not jump after releasing/reacquiring lock: $(cat "$log")"
+pass "fill_under_user releases state-dir lock during fill_delay_ms sleep"
+
+# (2) Transient window open+close on a freshly created workspace clears
+# FRESH_EMPTY_WS via openwindow event even if compact() only sees windows==0.
+write_stub '{"id":4}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":0,"ispersistent":false}]' \
+  '[{"address":"0xaa","workspace":{"id":1}}]'
+start_event_socket "$SOCK" $'createworkspacev2>>4,4\nopenwindow>>deadbeef,4,foot,tmp\nclosewindow>>deadbeef\n'
+rc=0
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$tmpdir/fresh-transient" \
+  PLONK_EMPTY_ACTIVE=fill PLONK_FILL_DELAY_MS=50 PATH="$stub:$PATH" \
+  timeout 1.2 "$PLONK" --watch >/dev/null 2>"$tmpdir/fresh-transient.err" || rc=$?
+[[ $rc == 124 ]] || fail "watch failed on transient window test: $(cat "$tmpdir/fresh-transient.err")"
+grep -Fq 'hl.dsp.focus({ workspace = "1" })' "$log" || fail "openwindow+closewindow burst left workspace 4 stuck in FRESH_EMPTY_WS: $(cat "$log")"
+pass "openwindow clears FRESH_EMPTY_WS even when closed before snapshot"
+
+# (3) keep_open=one pins an empty numeric workspace whose ispersistent is null/omitted.
+write_stub '{"id":4}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":4,"name":"4","monitor":"eDP-1","windows":0}]' \
+  '[{"address":"0xaa","workspace":{"id":1}}]'
+PLONK_KEEP_OPEN=one PLONK_STATE_DIR="$tmpdir/null-pers" run_plonk >/dev/null
+grep -Fq 'hl.workspace_rule({ workspace = "4", persistent = true })' "$log" ||
+  fail "keep_open=one skipped workspace with omitted/null ispersistent: $(cat "$log")"
+pass "keep_open=one handles omitted/null ispersistent as non-persistent"
+
+# (4) Integer elements inside _auto agree with Names.js / workspace-name / workspace-cycle.
+int_auto_names="$tmpdir/int-auto-names.json"
+printf '%s\n' '{"2":"Auto Two","3":"Typed Three","_auto":[2]}' >"$int_auto_names"
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' \
+  '[{"id":1,"name":"1","monitor":"eDP-1","windows":1},{"id":2,"name":"2","monitor":"eDP-1","windows":0,"ispersistent":false},{"id":3,"name":"3","monitor":"eDP-1","windows":1}]' \
+  '[{"address":"0xaa","workspace":{"id":1}},{"address":"0xbb","workspace":{"id":3}}]'
+WORKSPACE_NAMES_FILE="$int_auto_names" PLONK_RENUMBER=change_id run_plonk >/dev/null
+grep -Fq 'workspace = "2"' "$log" ||
+  fail "integer _auto entry reserved empty slot 2: $(cat "$log")"
+jq -e '."2" == "Typed Three" and (has("_auto") | not)' "$int_auto_names" >/dev/null ||
+  fail "integer _auto entry was not displaced cleanly: $(cat "$int_auto_names")"
+pass "integer _auto entries do not reserve slots and are displaced cleanly"
+
+# (5) Watch singleton lock fd 8 is closed in notify children so a lingering
+# notifier cannot block the next watcher from starting.
+fd8_state="$tmpdir/fd8-state"
+mkdir -p "$fd8_state"
+cat >"$stub/notify-send" <<'NEND'
+#!/usr/bin/env bash
+sleep 2 &
+exit 0
+NEND
+chmod +x "$stub/notify-send"
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' "$HOLE_GONE" "$HOLE_CLIENTS"
+start_event_socket "$SOCK" ""
+XDG_RUNTIME_DIR="$tmpdir" HYPRLAND_INSTANCE_SIGNATURE=watchsig PLONK_STATE_DIR="$fd8_state" \
+  PATH="$stub:$PATH" timeout 0.8 "$PLONK" --watch --notify >/dev/null 2>"$tmpdir/fd8.err" || true
+(exec 8<"$fd8_state/watch.lock" && flock -n 8) || fail "notify child inherited watch.lock fd 8"
+rm -f "$stub/notify-send"
+pass "watch lock fd 8 does not leak into notifier child processes"
+
 echo "all tests passed"

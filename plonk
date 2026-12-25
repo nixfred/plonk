@@ -43,7 +43,7 @@
 # Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
-VERSION=1.5.4
+VERSION=1.5.5
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -315,6 +315,7 @@ for c in hyprctl jq; do command -v "$c" >/dev/null || { echo "plonk: $c not foun
 # keyed WITHOUT the 0x prefix: `hyprctl clients -j` reports "0x5587fd748d40"
 # but socket2 events carry the bare hex ("movewindowv2>>5587fd748d40,3,3").
 COMPACT_LOCK_SKIPPED=0
+COMPACT_LOCK_HELD=0
 declare -A OWN_MOVES=() OWN_DESTROYS=() OWN_WSMOVES=() OWN_CREATES=()
 # rescue_stranded: how many rounds in a row each window has been found stranded
 # and pushed back. Kept across rounds so a window that will not move is given up
@@ -335,15 +336,15 @@ clear_own_events() {
 }
 
 # hyprctl dispatch exits 0 even on errors ("Invalid dispatcher", "warning: ...")
-# and prints errors to stdout; only the literal "ok" is success. Close fd 9 so
-# spawned hyprctl calls can never inherit the state-dir lock.
+# and prints errors to stdout; only the literal "ok" is success. Close lock fds
+# (8 watch singleton, 9 compact lock) so spawned calls never keep locks alive.
 hypr_dispatch() {
   local lua="$1" out
   shift
-  if out=$(hyprctl dispatch "$lua" 2>/dev/null 9>&-) && [[ $out == ok ]]; then
+  if out=$(hyprctl dispatch "$lua" 2>/dev/null 8>&- 9>&-) && [[ $out == ok ]]; then
     return 0
   fi
-  out=$(hyprctl dispatch "$@" 2>/dev/null 9>&-) && [[ $out == ok ]]
+  out=$(hyprctl dispatch "$@" 2>/dev/null 8>&- 9>&-) && [[ $out == ok ]]
 }
 
 # Escape a string for interpolation inside a double-quoted Lua literal.
@@ -372,7 +373,7 @@ state_dir_ok() {
 # when .name is a non-empty non-numeric string, and enforce ID uniqueness
 # across all rows that carry a numeric .id.
 read_workspaces() {
-  hyprctl workspaces -j 9>&- | jq -ces '
+  hyprctl workspaces -j 8>&- 9>&- | jq -ces '
     select(length == 1) | .[0] | select(type == "array")
     | select(all(.[];
         type == "object" and (
@@ -390,14 +391,14 @@ read_workspaces() {
 }
 
 read_clients() {
-  hyprctl clients -j 9>&- | jq -ces '
+  hyprctl clients -j 8>&- 9>&- | jq -ces '
     select(length == 1) | .[0] | select(type == "array")
     | select(all(.[]; type == "object" and
         (.workspace.id == null or (.workspace.id | type == "number" and . == floor))))'
 }
 
 read_active_id() {
-  hyprctl activeworkspace -j 9>&- | jq -ers '
+  hyprctl activeworkspace -j 8>&- 9>&- | jq -ers '
     select(length == 1) | .[0] | select(type == "object")
     | if (.id | type == "number" and . == floor) then .id
       elif .id == null and (.name | type == "string" and length > 0 and (test("^[0-9]+$") | not) and (test("[\t\r\n]") | not)) then 0
@@ -407,7 +408,7 @@ read_active_id() {
 # Never mistake a failed monitor query for an empty desktop. That would
 # make an empty workspace visible on a second screen look free to fill.
 read_monitors() {
-  hyprctl monitors -j 9>&- | jq -ces '
+  hyprctl monitors -j 8>&- 9>&- | jq -ces '
     select(length == 1) | .[0]
     | select(type == "array" and all(.[]; type == "object" and
         (.disabled == null or (.disabled | type == "boolean"))))
@@ -432,7 +433,7 @@ workspace_rows() { # workspaces monitors active [names]
   printf '%s\n' "$1" "$2" "$names" | jq -rs --argjson active "$3" \
       --arg group "$GROUP_MONITORS" --arg mode "$RENUMBER" --argjson status "$status_mode" '
     .[0] as $ws | .[1] as $mon | .[2] as $names
-    | (if ($names._auto | type) == "array" then $names._auto else [] end) as $auto
+    | (if ($names._auto | type) == "array" then [$names._auto[] | tostring] else [] end) as $auto
     | ($mon | sort_by([.x // 0, .y // 0, .name])) as $screens
     | [$screens[] | .activeWorkspace.id? // empty | select(type == "number" and . > 0)] as $shown
     | [$screens[].name] as $order
@@ -483,6 +484,7 @@ compact() {
   local rc=0
   read_config
   COMPACT_LOCK_SKIPPED=0
+  COMPACT_LOCK_HELD=0
   if state_dir_ok && command -v flock >/dev/null; then
     if { exec 9<"$STATE_DIR"; } 2>/dev/null; then
       if ! flock -w "$LOCK_WAIT" 9 2>/dev/null; then
@@ -491,9 +493,11 @@ compact() {
         echo "plonk: another plonk is compacting; skipping" >&2
         return 0
       fi
+      COMPACT_LOCK_HELD=1
     fi
   fi
   compact_unlocked || rc=$?
+  COMPACT_LOCK_HELD=0
   # Scope the redirect to the close. A bare `exec 9>&- 2>/dev/null` applies BOTH
   # redirections to this whole shell, permanently: after the daemon's first
   # round its stderr was /dev/null for the rest of its life, so every message
@@ -528,7 +532,7 @@ compact_unlocked() {
   # Re-sample focus after collecting the non-atomic snapshots. Read the name
   # and window count together, falling back to the matching workspace row.
   local focus_row
-  if ! active_json=$(hyprctl activeworkspace -j 2>/dev/null 9>&-) ||
+  if ! active_json=$(hyprctl activeworkspace -j 2>/dev/null 8>&- 9>&-) ||
      ! focus_row=$(jq -ers --argjson ws "$workspaces" '
         select(length == 1) | .[0] | select(type == "object")
         | (if (.id | type == "number" and . == floor) then .id
@@ -747,7 +751,7 @@ compact_unlocked() {
     # would have been the price of freeing it. An automatic label is
     # regenerated from window titles, so it is dropped rather than archived.
     if jq --arg s "$src" --arg d "$dst" '
-         (if (._auto | type) == "array" then ._auto else [] end) as $auto
+         (if (._auto | type) == "array" then [._auto[] | tostring] else [] end) as $auto
          | (.[$d] // "") as $held
          | (($held | type) == "string" and ($held | test("\\S"))
             and (($auto | index($d)) == null)) as $displaced
@@ -832,7 +836,7 @@ compact_unlocked() {
   # Emits {"names": <doc>, "carries": [...], "drops": [{src, dst, name, held}]}.
   carry_names() { # names-json previous-owners current-owners
     jq -c --argjson prev "$2" --argjson cur "$3" --argjson ws "$workspaces" '
-      def autolist: (if (._auto | type) == "array" then ._auto else [] end);
+      def autolist: (if (._auto | type) == "array" then [._auto[] | tostring] else [] end);
       . as $names
       | ($names | autolist) as $auto
       | [ $names | to_entries[]
@@ -878,7 +882,7 @@ compact_unlocked() {
     if [[ $RENUMBER == change_id && -z ${taken[$dst]+x} ]]; then
       # hyprctl exits 0 even on failure ("warning: ... ID is taken" /
       # "no such workspace" go to stdout); only the literal "ok" is success.
-      if out=$(hyprctl dispatch "hl.dsp.workspace.change_id({ workspace = \"$src\", id = $dst })" 2>/dev/null 9>&-) && [[ $out == ok ]]; then
+      if out=$(hyprctl dispatch "hl.dsp.workspace.change_id({ workspace = \"$src\", id = $dst })" 2>/dev/null 8>&- 9>&-) && [[ $out == ok ]]; then
         unset "taken[$src]"
         taken[$dst]=1
         clients=$(jq -c --argjson s "$src" --argjson d "$dst" 'map(if .workspace.id == $s then .workspace.id = $d else . end)' <<<"$clients" 2>/dev/null) || true
@@ -929,9 +933,9 @@ compact_unlocked() {
       [[ -L $stamp ]] || touch -- "$stamp" 2>/dev/null
     fi
     if command -v omarchy-notification-send >/dev/null; then
-      omarchy-notification-send --app-name plonk -g 󰕴 -u low "plonk" "$1" -t 1500 >/dev/null 2>&1 9>&- || true
+      omarchy-notification-send --app-name plonk -g 󰕴 -u low "plonk" "$1" -t 1500 >/dev/null 2>&1 8>&- 9>&- || true
     elif command -v notify-send >/dev/null; then
-      notify-send -a plonk -u low -t 1500 "plonk" "$1" >/dev/null 2>&1 9>&- || true
+      notify-send -a plonk -u low -t 1500 "plonk" "$1" >/dev/null 2>&1 8>&- 9>&- || true
     fi
   }
 
@@ -959,7 +963,25 @@ compact_unlocked() {
       | select($next != null)'
     mon=$(jq -er --argjson a "$a" "$candidates | \$m" <<<"$workspaces") || return 1
     delay_ms=$FILL_DELAY_MS
-    if ((delay_ms > 0)); then sleep "$((delay_ms / 1000)).$(printf '%03d' $((delay_ms % 1000)))"; fi
+    if ((delay_ms > 0)); then
+      # Release the state-dir lock while sleeping so workspace-name saves
+      # (3 s lock timeout) and manual plonks are not blocked by fill_delay_ms.
+      local released_lock=0
+      if ((COMPACT_LOCK_HELD)); then
+        flock -u 9 2>/dev/null || true
+        COMPACT_LOCK_HELD=0
+        released_lock=1
+      fi
+      sleep "$((delay_ms / 1000)).$(printf '%03d' $((delay_ms % 1000)))"
+      if ((released_lock)); then
+        if ! flock -w "$LOCK_WAIT" 9 2>/dev/null; then
+          COMPACT_LOCK_SKIPPED=1
+          echo "plonk: another plonk is compacting; skipping" >&2
+          return 0
+        fi
+        COMPACT_LOCK_HELD=1
+      fi
+    fi
     now_ws=$(read_workspaces 2>/dev/null) || return 0
     next=$(jq -er --argjson a "$a" --arg orig "$mon" \
       "$candidates | select(\$m == \$orig) | \$next" <<<"$now_ws") || return 0
@@ -1002,10 +1024,10 @@ compact_unlocked() {
   # (main-monitor.lua's PARK and friends) is not plonk's to manage.
   ws_persist() { # id true|false — Lua config first, legacy keyword as fallback
     local out
-    if out=$(hyprctl eval "hl.workspace_rule({ workspace = \"$1\", persistent = $2 })" 2>/dev/null 9>&-) && [[ $out == ok ]]; then
+    if out=$(hyprctl eval "hl.workspace_rule({ workspace = \"$1\", persistent = $2 })" 2>/dev/null 8>&- 9>&-) && [[ $out == ok ]]; then
       return 0
     fi
-    out=$(hyprctl keyword workspace "$1,persistent:$2" 2>/dev/null 9>&-) && [[ $out == ok ]]
+    out=$(hyprctl keyword workspace "$1,persistent:$2" 2>/dev/null 8>&- 9>&-) && [[ $out == ok ]]
   }
   held_read() {
     local id=''
@@ -1054,11 +1076,11 @@ compact_unlocked() {
     # already persistent from your own config is left alone unless it is the
     # very pin we placed.
     if ((active > 0 && active_windows == 0 && active_is_named == 0)) && [[ -z ${SKIP_IDS[$active]+x} ]]; then
-      # jq's // treats FALSE as empty just like null, so `first // "none"` on a
-      # workspace with ispersistent:false answers "none". Convert explicitly.
+      # jq's // treats FALSE as empty just like null; distinguish a missing row
+      # ("none") from an existing workspace whose ispersistent is false or null.
       cand_persistent=$(jq -r --argjson a "$active" \
-        '[.[] | select(.id == $a and ((.name // "") | test("^[0-9]+$"))) | .ispersistent]
-         | first | if . == null then "none" else tostring end' <<<"$workspaces")
+        '[.[] | select(.id == $a and ((.name // "") | test("^[0-9]+$"))) | (.ispersistent // false)]
+         | if length == 0 then "none" else (.[0] | tostring) end' <<<"$workspaces")
       if [[ $cand_persistent == false || ($cand_persistent == true && $active == "$prev") ]]; then want=$active; fi
     fi
     if ((prev != 0)); then
@@ -1074,7 +1096,7 @@ compact_unlocked() {
       # A config reload wipes runtime hl.workspace_rule pins while the held
       # workspace is still alive and empty: re-apply the pin if it dropped.
       if ((want != 0)); then
-        want_persistent=$(jq -r --argjson w "$want" '[.[] | select(.id == $w) | .ispersistent] | first | if . == null then "none" else tostring end' <<<"$workspaces")
+        want_persistent=$(jq -r --argjson w "$want" '[.[] | select(.id == $w) | (.ispersistent // false)] | if length == 0 then "none" else (.[0] | tostring) end' <<<"$workspaces")
         if [[ $want_persistent == false ]]; then
           if ((dry)); then
             echo "would hold workspace $want open"
@@ -1183,7 +1205,7 @@ compact_unlocked() {
   # modes) before the archive step ever sees them.
   if [[ -n $names_doc ]]; then
     names_doc=$(jq -c --argjson ws "$workspaces" --argjson active "$active" '
-      def autolist: (if (._auto | type) == "array" then ._auto else [] end);
+      def autolist: (if (._auto | type) == "array" then [._auto[] | tostring] else [] end);
       autolist as $auto
       | [ $auto[] | select(type == "string" and test("^[1-9][0-9]*$"))
           | select((tonumber) as $id
@@ -1588,11 +1610,23 @@ watch_connection() {
   }
 
   record_fresh_ws() { # ev payload
-    local ws_id=${2%%,*}
-    [[ $ws_id =~ ^[1-9][0-9]*$ ]] || return 0
+    local ws_id='' rest
     case "$1" in
-      createworkspace|createworkspacev2) FRESH_EMPTY_WS[$ws_id]=1 ;;
-      destroyworkspace|destroyworkspacev2) unset 'FRESH_EMPTY_WS[$ws_id]' ;;
+      createworkspace|createworkspacev2)
+        ws_id=${2%%,*}
+        [[ $ws_id =~ ^[1-9][0-9]*$ ]] && FRESH_EMPTY_WS[$ws_id]=1
+        ;;
+      destroyworkspace|destroyworkspacev2)
+        ws_id=${2%%,*}
+        [[ $ws_id =~ ^[1-9][0-9]*$ ]] && unset 'FRESH_EMPTY_WS[$ws_id]'
+        ;;
+      openwindow|movewindow|movewindowv2)
+        if [[ $2 == *,* ]]; then
+          rest=${2#*,}
+          ws_id=${rest%%,*}
+          [[ $ws_id =~ ^[1-9][0-9]*$ ]] && unset 'FRESH_EMPTY_WS[$ws_id]'
+        fi
+        ;;
     esac
   }
 
@@ -1622,7 +1656,7 @@ watch_connection() {
   need=0
   # Is the hyprshell/Swish switcher overlay actually up right now?
   overlay_open() {
-    hyprctl layers -j 2>/dev/null | jq -e '[.. | objects | .namespace? // empty] | any(. == "hyprshell_switch")' >/dev/null 2>&1
+    hyprctl layers -j 2>/dev/null 8>&- 9>&- | jq -e '[.. | objects | .namespace? // empty] | any(. == "hyprshell_switch")' >/dev/null 2>&1
   }
   # Connect before the initial compact. Events that land during that first
   # snapshot are buffered on this fd and cannot fall through a startup gap.
