@@ -2388,4 +2388,37 @@ wait "$server_pid" || [[ $? == 124 ]] || fail "test listener failed: $(cat "$tmp
   fail "unexpected connection count before the third attempt: $(cat "$log")"
 pass "a listener that keeps hanging up gets backoff and one warning"
 
+# Hyprland 0.57+ omits .id on special and named workspaces (workspaces -j,
+# monitors -j activeWorkspace, activeworkspace -j, clients -j). Multiple
+# id-less entries must pass snapshot validation while numeric gaps compact
+# cleanly (e.g. 1, 10 -> 1, 2), and missing .id on a numeric workspace name
+# must still be rejected as corrupt.
+h57_ws='[{"address":"pharos","type":"normal","name":"pharos","monitor":"eDP-1","windows":0,"ispersistent":true},{"address":"special:minimized","type":"special","name":"special:minimized","monitor":"eDP-1","windows":1,"ispersistent":false},{"address":"special:grok","type":"special","name":"special:grok","monitor":"eDP-1","windows":1,"ispersistent":false},{"address":"1","id":1,"type":"normal","name":"1","monitor":"eDP-1","windows":1,"ispersistent":false},{"address":"10","id":10,"type":"normal","name":"10","monitor":"eDP-1","windows":1,"ispersistent":false}]'
+h57_mon='[{"name":"eDP-1","x":0,"y":0,"activeWorkspace":{"address":"10","id":10,"type":"normal","name":"10"}},{"name":"HDMI-A-1","x":1920,"y":0,"activeWorkspace":{"address":"pharos","type":"normal","name":"pharos"}}]'
+h57_cl='[{"address":"0xaa","workspace":{"id":1}},{"address":"0xbb","workspace":{"id":10}},{"address":"0xcc","workspace":{"id":null,"name":"special:grok"}}]'
+write_stub '{"address":"10","id":10,"type":"normal","name":"10"}' "$h57_mon" "$h57_ws" "$h57_cl"
+json=$(run_plonk --status --json)
+jq -e '.active == 10 and .occupied == [1,10] and .first_gap == 2' <<<"$json" >/dev/null ||
+  fail "Hyprland 0.57 status failed: $json"
+PLONK_RENUMBER=change_id run_plonk >/dev/null
+grep -Fq 'change_id({ workspace = "10", id = 2 })' "$log" ||
+  fail "Hyprland 0.57 compact did not move 10 -> 2: $(cat "$log")"
+# Also works while focused directly on an id-less named workspace (pharos).
+write_stub '{"address":"pharos","type":"normal","name":"pharos"}' "$h57_mon" "$h57_ws" "$h57_cl"
+json=$(run_plonk --status --json)
+jq -e '.active == 0 and .occupied == [1,10] and .first_gap == 2' <<<"$json" >/dev/null ||
+  fail "Hyprland 0.57 named-active status failed: $json"
+PLONK_RENUMBER=change_id run_plonk >/dev/null
+grep -Fq 'change_id({ workspace = "10", id = 2 })' "$log" ||
+  fail "Hyprland 0.57 named-active compact failed: $(cat "$log")"
+grep -Fq 'hl.dsp.focus' "$log" &&
+  fail "named active workspace must not steal focus during compact: $(cat "$log")"
+# Corrupt numeric workspace missing .id is still rejected.
+write_stub '{"id":1}' '[{"name":"eDP-1"}]' '[{"name":"1","monitor":"eDP-1","windows":1}]' "$h57_cl"
+if run_plonk >"$tmpdir/out" 2>"$tmpdir/err"; then
+  fail "numeric workspace missing .id must still be rejected"
+fi
+grep -Fq 'could not read workspaces' "$tmpdir/err" || fail "missing error for numeric workspace without id"
+pass "Hyprland 0.57 id-less special/named workspaces compact cleanly without breaking snapshot guards"
+
 echo "all tests passed"

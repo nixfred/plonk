@@ -43,7 +43,7 @@
 # Usage: plonk [-n|--dry-run] [--notify] | plonk --watch [--notify] | plonk --status [--json] | plonk --version
 set -euo pipefail
 export LC_NUMERIC=C
-VERSION=1.5.3
+VERSION=1.5.4
 
 if [[ ${WORKSPACE_NAMES_FILE+x} ]]; then
   NAMES_FILE=$WORKSPACE_NAMES_FILE
@@ -368,17 +368,25 @@ state_dir_ok() {
 
 # Validate the entire snapshot before planning. A partial row or duplicate ID
 # can otherwise look like a free slot, even when jq parsed the array just fine.
+# Hyprland 0.57+ omits .id on special and named workspaces; accept those only
+# when .name is a non-empty non-numeric string, and enforce ID uniqueness
+# across all rows that carry a numeric .id.
 read_workspaces() {
   hyprctl workspaces -j 9>&- | jq -ces '
     select(length == 1) | .[0] | select(type == "array")
     | select(all(.[];
-        (.id | type == "number" and . == floor) and
-        (.id <= 0 or (
-          (.windows | type == "number" and . >= 0 and . == floor) and
-          (.name | type == "string") and
-          (.monitor | type == "string" and (test("[\t\r\n]") | not)) and
-          (.ispersistent == null or (.ispersistent | type == "boolean"))))))
-    | select((unique_by(.id) | length) == length)'
+        type == "object" and (
+          ((.id | type == "number" and . == floor) and
+           (.id <= 0 or (
+             (.windows | type == "number" and . >= 0 and . == floor) and
+             (.name | type == "string") and
+             (.monitor | type == "string" and (test("[\t\r\n]") | not)) and
+             (.ispersistent == null or (.ispersistent | type == "boolean")))))
+          or
+          (.id == null and
+           (.name | type == "string" and length > 0 and (test("^[0-9]+$") | not) and (test("[\t\r\n]") | not)))
+        )))
+    | select(([.[] | select(.id != null)] | (unique_by(.id) | length) == length))'
 }
 
 read_clients() {
@@ -389,7 +397,11 @@ read_clients() {
 }
 
 read_active_id() {
-  hyprctl activeworkspace -j 9>&- | jq -ers 'select(length == 1) | .[0].id | select(type == "number" and . == floor)'
+  hyprctl activeworkspace -j 9>&- | jq -ers '
+    select(length == 1) | .[0] | select(type == "object")
+    | if (.id | type == "number" and . == floor) then .id
+      elif .id == null and (.name | type == "string" and length > 0 and (test("^[0-9]+$") | not) and (test("[\t\r\n]") | not)) then 0
+      else empty end'
 }
 
 # Never mistake a failed monitor query for an empty desktop. That would
@@ -403,7 +415,11 @@ read_monitors() {
     | select(all(.[];
         (.name | type == "string" and length > 0) and
         (if has("activeWorkspace") then
-           (.activeWorkspace.id | type == "number" and . == floor)
+           (.activeWorkspace | type == "object") and (
+             (.activeWorkspace.id | type == "number" and . == floor) or
+             (.activeWorkspace.id == null and
+              (.activeWorkspace.name | type == "string" and length > 0 and (test("^[0-9]+$") | not) and (test("[\t\r\n]") | not)))
+           )
          else true end)))
     | select((unique_by(.name) | length) == length)'
 }
@@ -424,10 +440,11 @@ workspace_rows() { # workspaces monitors active [names]
     # query. Do not move windows onto that head while the snapshots differ.
     | ($ws + [$shown[] as $id | select($id != $active and all($ws[]; .id != $id))
               | {id:$id, name:"", windows:0, monitor:""}])
+    | map(select((.id | type == "number") and .id > 0))
     | (if $group == "on" and $status == 0 then
          sort_by(.monitor as $m | [($order | index($m) // ($order | length)), .id])
        else sort_by(.id) end)
-    | .[] | select(.id > 0)
+    | .[]
     | .id as $id | ($id | tostring) as $key
     | (if (.name | test("^[0-9]+$") | not) then "named"
        elif .ispersistent == true then "reserved"
@@ -513,9 +530,11 @@ compact_unlocked() {
   local focus_row
   if ! active_json=$(hyprctl activeworkspace -j 2>/dev/null 9>&-) ||
      ! focus_row=$(jq -ers --argjson ws "$workspaces" '
-        select(length == 1) | .[0] |
-        .id as $a | select($a | type == "number" and . == floor)
-        | ([$ws[] | select(.id == $a)] | first) as $row
+        select(length == 1) | .[0] | select(type == "object")
+        | (if (.id | type == "number" and . == floor) then .id
+           elif .id == null and (.name | type == "string" and length > 0 and (test("^[0-9]+$") | not) and (test("[\t\r\n]") | not)) then 0
+           else empty end) as $a
+        | (if $a > 0 then ([$ws[] | select(.id == $a)] | first) else null end) as $row
         | [$a, ($row.windows // 0), (if (.name // "") == "" then ($row.name // "") else .name end)]
         | @tsv' <<<"$active_json" 2>/dev/null) ||
      [[ $focus_row == *$'\n'* ]]; then
@@ -934,7 +953,7 @@ compact_unlocked() {
       | .[] | select(.id == $a and .windows == 0 and .ispersistent != true
                       and (.name | test("^[0-9]+$")) and .monitor != "")
       | .monitor as $m
-      | [$ws[] | select(.id > 0 and .windows > 0 and .monitor == $m
+      | [$ws[] | select((.id | type == "number") and .id > 0 and .windows > 0 and .monitor == $m
                           and (.name | test("^[0-9]+$"))) | .id] as $ids
       | (($ids | map(select(. > $a)) | min) // ($ids | map(select(. < $a)) | max)) as $next
       | select($next != null)'
@@ -956,7 +975,7 @@ compact_unlocked() {
     local -A still_empty=()
     while IFS= read -r fws_id; do
       if [[ -n ${FRESH_EMPTY_WS[$fws_id]+x} ]]; then still_empty[$fws_id]=1; fi
-    done < <(jq -r '.[] | select(.id > 0 and .windows == 0) | .id' <<<"$workspaces")
+    done < <(jq -r '.[] | select((.id | type == "number") and .id > 0 and .windows == 0) | .id' <<<"$workspaces")
     FRESH_EMPTY_WS=()
     for fws_id in "${!still_empty[@]}"; do FRESH_EMPTY_WS[$fws_id]=1; done
   fi
